@@ -2,7 +2,6 @@
 use core::marker::PhantomData;
 
 use embassy_futures::select::{Either, Either3, select, select3};
-use uom::si::power::watt;
 use usbpd_traits::Driver;
 
 use super::device_policy_manager::DevicePolicyManager;
@@ -1278,7 +1277,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                 //
                 // Per spec 6.4.10, the Data field shall be set to the EPR Sink Operational PDP.
                 //
-                let pdp_watts: u8 = operational_pdp.get::<watt>() as u8;
+                let pdp_watts = (operational_pdp.value / units::MICROWATTS_PER_WATT) as u8;
                 self.protocol_layer.transmit_epr_mode(Action::Enter, pdp_watts).await?;
 
                 // Section 6.6.21.1: one continuous timer, anchored at Enter's

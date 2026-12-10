@@ -509,10 +509,11 @@ impl SourceCapabilities {
     /// - Fixed Supply PDOs offering 28V, 36V, or 48V (voltage > 20V)
     /// - EPR AVS APDOs
     pub fn has_epr_pdo_in_spr_positions(&self) -> bool {
-        let max_spr_voltage = ElectricPotential::new::<volt>(20);
+        // 20 V, the highest SPR fixed voltage, in the PDO's 50 mV units.
+        const MAX_SPR_RAW_VOLTAGE: u16 = 20_000 / 50;
         self.0.iter().take(7).any(|pdo| match pdo {
             // EPR Fixed Supply: voltage > 20V
-            PowerDataObject::FixedSupply(f) => f.voltage() > max_spr_voltage,
+            PowerDataObject::FixedSupply(f) => f.raw_voltage() > MAX_SPR_RAW_VOLTAGE,
             // EPR AVS APDO
             PowerDataObject::Augmented(Augmented::Epr(_)) => true,
             _ => false,

@@ -43,6 +43,12 @@ pub mod units {
         u32,
         (millimeter, kilogram, second, milliampere, kelvin, mole, candela)
     );
+
+    /// Microwatts per watt: [`Power`]'s base unit in this system is the
+    /// microwatt. Integer code uses it instead of `uom`'s conversions, which
+    /// go through `f64` and link software floating point on targets without
+    /// a double-precision FPU.
+    pub const MICROWATTS_PER_WATT: u32 = 1_000_000;
 }
 
 /// Defines a unit for electric current in 50 mA steps.

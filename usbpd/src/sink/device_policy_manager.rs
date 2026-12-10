@@ -56,7 +56,11 @@ pub enum Event {
 impl Event {
     /// Enter with the SKEDB operational PDP in whole watts (section 6.4.10).
     pub fn enter_epr_mode(operational_pdp_w: u8) -> Self {
-        Self::EnterEprMode(Power::new::<uom::si::power::watt>(u32::from(operational_pdp_w)))
+        Self::EnterEprMode(Power {
+            dimension: core::marker::PhantomData,
+            units: core::marker::PhantomData,
+            value: u32::from(operational_pdp_w) * crate::units::MICROWATTS_PER_WATT,
+        })
     }
 }
 
