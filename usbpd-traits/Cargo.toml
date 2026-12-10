@@ -11,9 +11,9 @@ rust-version.workspace = true
 repository.workspace = true
 license.workspace = true
 
-[dependencies]
-defmt = { workspace = true, optional = true }
-
 [features]
 default = []
 defmt = ["dep:defmt"]
+
+[dependencies]
+defmt = { workspace = true, optional = true }

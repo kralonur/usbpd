@@ -13,17 +13,16 @@ license = "MIT"
 exclude = ["/.gitignore", "/.github/"]
 
 [workspace.dependencies]
-usbpd-traits = { version = "2.0.0", path = "./usbpd-traits" }
-proc-bitfield = "0.5.3"
-byteorder = { version = "1.5.0", default-features = false }
-heapless = "0.9.3"
-uom = { version = "0.38.0", default-features = false }
+byteorder = { version = "1.5.1", default-features = false }
+defmt = "1.2.0"
 embassy-futures = "0.1.2"
-
+heapless = "0.9.4"
+log = "0.4.35"
+proc-bitfield = "0.5.3"
+serde = { version = "1.0.230", default-features = false }
 
 thiserror = { version = "2.0.21", default-features = false }
-defmt = "1.1.1"
-log = "0.4.34"
-serde = { version = "1.0.229", default-features = false }
 
-tokio = "1.53.2"
+tokio = "1.54.1"
+uom = { version = "0.38.0", default-features = false }
+usbpd-traits = { version = "2.0.0", path = "./usbpd-traits" }
