@@ -3,6 +3,42 @@
 use super::*;
 use crate::dummy::{DUMMY_CAPABILITIES, DummyDriver, DummyTimer, MAX_DATA_MESSAGE_SIZE};
 
+#[test]
+fn truncated_headers_return_length_errors() {
+    // PD3 extended Status header, including the two-byte Extended Header.
+    let status = [0xa2, 0x81, 0, 0];
+    for len in 0..status.len() {
+        std::assert!(matches!(
+            Message::from_bytes(&status[..len]),
+            Err(ParseError::InvalidLength { .. })
+        ));
+    }
+}
+
+#[test]
+fn invalid_epr_capability_lists_are_never_partially_decoded() {
+    // Partial PDO, one past the PD limit, and one past the Vec capacity.
+    for payload in [&[0; 5][..], &[0; 12 * 4][..], &[0; 17 * 4][..]] {
+        std::assert!(matches!(
+            Message::parse_extended_payload(ExtendedMessageType::EprSourceCapabilities, payload),
+            Extended::Unknown
+        ));
+    }
+}
+
+#[tokio::test]
+async fn orphan_epr_continuation_is_not_a_complete_message() {
+    let mut protocol = protocol();
+    // A final chunk with no preceding chunk 0 must not be parsed as a new offer.
+    let mut frame = crate::dummy::DUMMY_EPR_SOURCE_CAPS_CHUNK_1;
+    frame[2] = (frame.len() - MSG_HEADER_SIZE - EXT_HEADER_SIZE) as u8;
+    protocol.driver.inject_received_data(&frame);
+    std::assert!(matches!(
+        protocol.receive_message().await,
+        Err(ProtocolError::RxError(RxError::UnsupportedMessage))
+    ));
+}
+
 fn protocol() -> ProtocolLayer<DummyDriver<MAX_DATA_MESSAGE_SIZE>, DummyTimer> {
     ProtocolLayer::new(
         DummyDriver::new(),

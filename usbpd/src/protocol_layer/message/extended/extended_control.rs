@@ -79,9 +79,14 @@ impl ExtendedControl {
     }
 
     /// Parse an extended control message from bytes.
-    pub fn from_bytes(buf: &[u8]) -> Self {
-        assert!(buf.len() >= 2);
-        Self(LittleEndian::read_u16(buf))
+    pub fn from_bytes(buf: &[u8]) -> Result<Self, crate::protocol_layer::message::ParseError> {
+        let bytes = buf
+            .first_chunk()
+            .ok_or(crate::protocol_layer::message::ParseError::InvalidLength {
+                expected: core::mem::size_of::<u16>(),
+                found: buf.len(),
+            })?;
+        Ok(Self(u16::from_le_bytes(*bytes)))
     }
 }
 
