@@ -158,8 +158,6 @@ impl Extended {
 
 bitfield! {
     /// Extended message header.
-    ///
-    /// Chunked messages are currently unsupported.
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
     #[cfg_attr(feature = "defmt", derive(defmt::Format))]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -188,9 +186,12 @@ impl ExtendedHeader {
     }
 
     /// Parse an extended header from bytes.
-    pub fn from_bytes(buf: &[u8]) -> Self {
-        assert!(buf.len() >= 2);
-        Self(LittleEndian::read_u16(buf))
+    pub fn from_bytes(buf: &[u8]) -> Result<Self, super::ParseError> {
+        let bytes = buf.first_chunk().ok_or(super::ParseError::InvalidLength {
+            expected: crate::protocol_layer::EXT_HEADER_SIZE,
+            found: buf.len(),
+        })?;
+        Ok(Self(u16::from_le_bytes(*bytes)))
     }
 }
 

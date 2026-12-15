@@ -7,9 +7,8 @@
 //! - reset operation,
 //! - error handling,
 //! - state behaviour.
-//!
-//! At this point in time, the protocol layer does not support extended messages.
 
+mod epr;
 pub mod message;
 
 use core::future::Future;
@@ -27,7 +26,6 @@ use usbpd_traits::{Driver, DriverRxError, DriverTxError};
 
 use crate::PowerRole;
 use crate::counters::{Counter, CounterType, Error as CounterError};
-use crate::protocol_layer::message::data::epr_mode::EprModeDataObject;
 use crate::protocol_layer::message::data::source_capabilities::SourceCapabilities;
 use crate::protocol_layer::message::extended::Extended;
 use crate::protocol_layer::message::{ParseError, Payload};
@@ -41,8 +39,9 @@ const MSG_HEADER_SIZE: usize = 2;
 
 /// Size of the extended message header in bytes.
 const EXT_HEADER_SIZE: usize = 2;
-/// Chunk payload ceiling and EPR capability positions (sections 6.12.2, 6.5.15.1).
-const CHUNK_DATA_SIZE: usize = 26;
+/// Bytes per chunk (PD 3.2 §6.12.2).
+const CHUNK_DATA_SIZE: usize = message::extended::chunked::MAX_EXTENDED_MSG_CHUNK_LEN;
+/// Maximum PDO count in EPR capability messages (PD 3.2 §6.5.18).
 const EPR_CAPABILITIES_OBJECTS: usize = 11;
 
 /// Errors that can occur in the protocol layer.
@@ -255,24 +254,24 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         TimerType::get_timer::<TIMER>(timer_type)
     }
 
-    /// Receive a simple (non-chunked) message from the driver.
-    /// Used by wait_for_good_crc to avoid recursion with chunked message handling.
-    async fn receive_simple(&mut self) -> Result<Message, RxError> {
+    /// Reject invalid lengths at the driver boundary, including during GoodCRC waits.
+    async fn receive_frame<'a>(&mut self, buffer: &'a mut [u8]) -> Result<&'a [u8], RxError> {
         loop {
-            let mut buffer = Self::get_message_buffer();
-
-            let length = match self.driver.receive(&mut buffer).await {
-                Ok(length) => length,
+            match self.driver.receive(buffer).await {
+                Ok(length) => return buffer.get(..length).ok_or(RxError::UnsupportedMessage),
                 Err(DriverRxError::Discarded) => continue,
                 Err(DriverRxError::HardReset) => {
                     self.reset_revision();
                     return Err(RxError::HardReset);
                 }
-            };
-
-            let message = Message::from_bytes(&buffer[..length])?;
-            return Ok(message);
+            }
         }
+    }
+
+    /// Used by wait_for_good_crc to avoid recursion with chunked message handling.
+    async fn receive_simple(&mut self) -> Result<Message, RxError> {
+        let mut buffer = Self::get_message_buffer();
+        Ok(Message::from_bytes(self.receive_frame(&mut buffer).await?)?)
     }
 
     /// Wait until a GoodCrc message is received, or a timeout occurs.
@@ -544,6 +543,9 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
 
     /// Receive a message, assembling chunked extended messages as needed.
     async fn receive_message_inner(&mut self) -> Result<Message, RxError> {
+        // Only this receive may complete its assembly. A cancelled wait (e.g.
+        // SenderResponseTimer) must not leave a continuation for the next one.
+        self.reset_chunked_rx();
         loop {
             if let Some(message) = self.pending_rx.pop_front() {
                 // Already acknowledged and deduplicated; only apply post-receive checks.
@@ -557,44 +559,17 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
                 return Ok(message);
             }
             let mut buffer = Self::get_message_buffer();
-
-            let length = match self.driver.receive(&mut buffer).await {
-                Ok(length) => length,
-                Err(DriverRxError::Discarded) => continue,
-                Err(DriverRxError::HardReset) => {
-                    self.reset_revision();
-                    return Err(RxError::HardReset);
-                }
-            };
-
-            // Parse header early to handle chunking.
-            let header = Header::from_bytes(&buffer[..length.min(MSG_HEADER_SIZE)])?;
-            let message_type = header.message_type();
-
-            if matches!(message_type, MessageType::Extended(_)) {
-                let ext_header_end = MSG_HEADER_SIZE + EXT_HEADER_SIZE;
-                if length < ext_header_end {
-                    return Err(ParseError::InvalidLength {
-                        expected: ext_header_end,
-                        found: length,
-                    }
-                    .into());
-                }
-                let ext_header =
-                    message::extended::ExtendedHeader::from_bytes(&buffer[MSG_HEADER_SIZE..ext_header_end]);
-                let payload = &buffer[ext_header_end..length];
+            let frame = self.receive_frame(&mut buffer).await?;
+            let header = Header::from_bytes(&frame[..frame.len().min(MSG_HEADER_SIZE)])?;
+            if let MessageType::Extended(msg_type) = header.message_type() {
+                let ext_header = message::extended::ExtendedHeader::from_bytes(&frame[MSG_HEADER_SIZE..])?;
+                let payload = &frame[MSG_HEADER_SIZE + EXT_HEADER_SIZE..];
                 let total_size = ext_header.data_size();
-                let chunked = ext_header.chunked();
-                let chunk_number = ext_header.chunk_number();
-                let msg_type = match message_type {
-                    MessageType::Extended(mt) => mt,
-                    _ => unreachable!(),
-                };
-
-                if chunked {
+                if ext_header.chunked() {
+                    let chunk_number = ext_header.chunk_number();
                     trace!(
                         "Received chunked extended message {:?}, chunk {}, size {}",
-                        message_type,
+                        msg_type,
                         chunk_number,
                         payload.len()
                     );
@@ -608,92 +583,39 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
                     if chunk_number > 9 {
                         continue;
                     }
-                    if !self.chunking {
-                        // A stray Chunk request is not part of a received multi-Chunk Message.
-                        if ext_header.request_chunk() {
-                            return Err(RxError::UnsupportedMessage);
-                        }
-                        if chunk_number > 0 || payload.len() < total_size as usize {
-                            return Err(RxError::ChunkingNotSupported);
-                        }
-                    }
-
-                    let (expected_total, expected_next) = match self.extended_rx_expected {
-                        Some((ty, total, next)) if ty == msg_type => (total, next),
-                        _ => (total_size, 0),
-                    };
-
-                    // Ensure chunks arrive in order.
-                    if expected_next != 0 && chunk_number != expected_next {
+                    // Requests belong to the sender. A continuation must match
+                    // the first chunk's type, declared size and next position.
+                    if ext_header.request_chunk()
+                        || total_size as usize > message::extended::chunked::MAX_EXTENDED_MSG_LEN
+                        || payload.len() > CHUNK_DATA_SIZE
+                    {
                         self.reset_chunked_rx();
                         return Err(RxError::UnsupportedMessage);
                     }
-
-                    if chunk_number == 0 || expected_next == 0 {
-                        self.extended_rx_buffer.clear();
-                        self.extended_rx_expected = Some((msg_type, total_size, 1));
-                    } else {
-                        self.extended_rx_expected = Some((msg_type, expected_total, expected_next + 1));
+                    if !self.chunking && (chunk_number > 0 || payload.len() < total_size as usize) {
+                        return Err(RxError::ChunkingNotSupported);
                     }
-
-                    if self.extended_rx_buffer.len() + payload.len() > self.extended_rx_buffer.capacity() {
+                    let expected = self.extended_rx_expected.unwrap_or((msg_type, total_size, 0));
+                    let remaining = (total_size as usize).saturating_sub(self.extended_rx_buffer.len());
+                    if expected != (msg_type, total_size, chunk_number)
+                        || payload.len() < remaining.min(CHUNK_DATA_SIZE)
+                        || self.extended_rx_buffer.extend_from_slice(payload).is_err()
+                    {
                         self.reset_chunked_rx();
                         return Err(RxError::UnsupportedMessage);
                     }
-                    if self.extended_rx_buffer.extend_from_slice(payload).is_err() {
-                        self.reset_chunked_rx();
-                        return Err(RxError::UnsupportedMessage);
-                    }
-
                     if self.extended_rx_buffer.len() < total_size as usize {
-                        // Need more chunks - send chunk request per spec 6.12.2.1.2.4
-                        let next_chunk = self
-                            .extended_rx_expected
-                            .as_ref()
-                            .map(|(_, _, next)| *next)
-                            .unwrap_or(1);
-                        self.transmit_chunk_request(msg_type, next_chunk).await?;
+                        let next = chunk_number + 1;
+                        self.extended_rx_expected = Some((msg_type, total_size, next));
+                        self.transmit_chunk_request(msg_type, next).await?;
                         continue;
                     }
 
-                    // All chunks received, parse payload.
-                    let ext_payload = &self.extended_rx_buffer[..total_size as usize];
-                    let parsed_payload = match msg_type {
-                        ExtendedMessageType::ExtendedControl if ext_payload.len() >= 2 => {
-                            Payload::Extended(message::extended::Extended::ExtendedControl(
-                                message::extended::extended_control::ExtendedControl::from_bytes(ext_payload),
-                            ))
-                        }
-                        ExtendedMessageType::EprSourceCapabilities => {
-                            Payload::Extended(message::extended::Extended::EprSourceCapabilities(
-                                ext_payload
-                                    .as_chunks::<4>()
-                                    .0
-                                    .iter()
-                                    .map(|buf| {
-                                        message::data::source_capabilities::parse_raw_pdo(u32::from_le_bytes(*buf))
-                                    })
-                                    .collect(),
-                            ))
-                        }
-                        // Table 6.58: the PPSSDB is exactly 4 bytes.
-                        ExtendedMessageType::PpsStatus if ext_payload.len() == 4 => {
-                            Payload::Extended(message::extended::Extended::PpsStatus([
-                                ext_payload[0],
-                                ext_payload[1],
-                                ext_payload[2],
-                                ext_payload[3],
-                            ]))
-                        }
-                        _ => Payload::Extended(
-                            message::extended::Extended::information(msg_type, ext_payload)
-                                .unwrap_or(message::extended::Extended::Unknown),
-                        ),
-                    };
-
-                    self.extended_rx_expected = None;
+                    let payload =
+                        Message::parse_extended_payload(msg_type, &self.extended_rx_buffer[..total_size as usize]);
+                    self.reset_chunked_rx();
                     let mut message = Message::new(header);
-                    message.payload = Some(parsed_payload);
+                    message.payload = Some(Payload::Extended(payload));
 
                     trace!("Received assembled extended message {:?}", message);
                     return Ok(message);
@@ -701,7 +623,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             }
 
             // Non-extended or unchunked extended messages.
-            let message = Message::from_bytes(&buffer[..length])?;
+            let message = Message::from_bytes(frame)?;
 
             if message.header.message_type() == MessageType::Control(ControlMessageType::SoftReset) {
                 self.handle_soft_reset(&message).await?;
@@ -902,24 +824,6 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         self.transmit(message).await
     }
 
-    /// Transmit an EPR mode data message.
-    pub async fn transmit_epr_mode(
-        &mut self,
-        action: message::data::epr_mode::Action,
-        data: u8,
-    ) -> Result<(), ProtocolError> {
-        let header = Header::new_data(
-            self.default_header,
-            self.counters.tx_message,
-            DataMessageType::EprMode,
-            1,
-        );
-
-        let mdo = EprModeDataObject::default().with_action(action).with_data(data);
-
-        self.transmit(Message::new_with_data(header, Data::EprMode(mdo))).await
-    }
-
     /// Transmit a chunk request message per USB PD spec 6.12.2.1.2.4.
     ///
     /// A chunk request is an extended message with:
@@ -1093,77 +997,6 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             .await
     }
 
-    /// Transmit EPR sink capabilities in response to EPR_Get_Sink_Cap.
-    ///
-    /// Per USB PD Spec R3.2 Section 8.3.3.3.10, sinks respond to EPR_Get_Sink_Cap
-    /// messages with an EPR_Sink_Capabilities message.
-    pub async fn transmit_epr_sink_capabilities(
-        &mut self,
-        capabilities: message::data::sink_capabilities::SinkCapabilities,
-    ) -> Result<(), ProtocolError> {
-        let mut block = [0; EPR_CAPABILITIES_OBJECTS * core::mem::size_of::<u32>()];
-        let size = capabilities.to_bytes(&mut block);
-        if size == 0 {
-            return Err(ProtocolError::UnexpectedMessage);
-        }
-        for (chunk, carried) in block[..size].chunks(CHUNK_DATA_SIZE).enumerate() {
-            if chunk > 0 {
-                self.receive_epr_sink_chunk_request(chunk as u8).await?;
-            }
-            let objects = (EXT_HEADER_SIZE + carried.len()).div_ceil(core::mem::size_of::<u32>());
-            let header = Header::new_extended(
-                self.default_header,
-                self.counters.tx_message,
-                ExtendedMessageType::EprSinkCapabilities,
-                objects as u8,
-            );
-            let extended = message::extended::ExtendedHeader::new(size as u16)
-                .with_chunked(true)
-                .with_chunk_number(chunk as u8);
-            let mut bytes = [0; MSG_HEADER_SIZE + EXT_HEADER_SIZE + CHUNK_DATA_SIZE];
-            header.to_bytes(&mut bytes);
-            extended.to_bytes(&mut bytes[MSG_HEADER_SIZE..]);
-            let start = MSG_HEADER_SIZE + EXT_HEADER_SIZE;
-            bytes[start..start + carried.len()].copy_from_slice(carried);
-            self.transmit_bytes(&bytes[..MSG_HEADER_SIZE + objects * core::mem::size_of::<u32>()])
-                .await?;
-        }
-        Ok(())
-    }
-
-    /// Wait for and acknowledge the requested next Chunk, without feeding a
-    /// Chunk Request into the received-data assembler (section 6.12.2.1.1).
-    async fn receive_epr_sink_chunk_request(&mut self, chunk: u8) -> Result<(), ProtocolError> {
-        let receive = async {
-            loop {
-                let mut bytes = [0; MSG_HEADER_SIZE + EXT_HEADER_SIZE + CHUNK_DATA_SIZE];
-                let len = self.driver.receive(&mut bytes).await.map_err(|error| match error {
-                    DriverRxError::HardReset => RxError::HardReset,
-                    DriverRxError::Discarded => RxError::UnsupportedMessage,
-                })?;
-                let frame = bytes.get(..len).ok_or(RxError::UnsupportedMessage)?;
-                let (header, extended, _) = Message::parse_extended_chunk(frame).map_err(RxError::from)?;
-                if header.message_type() != MessageType::Extended(ExtendedMessageType::EprSinkCapabilities)
-                    || !extended.chunked()
-                    || !extended.request_chunk()
-                    || extended.chunk_number() != chunk
-                    || extended.data_size() != 0
-                    || header.num_objects() != 1
-                {
-                    return Err(ProtocolError::UnexpectedMessage);
-                }
-                self.detect_revision(header)?;
-                if !self.handle_rx_ack(&Message::new(header)).await? {
-                    return Ok(());
-                }
-            }
-        };
-        match select(TimerType::get_timer::<TIMER>(TimerType::ChunkSenderRequest), receive).await {
-            Either::First(_) => Err(RxError::ReceiveTimeout.into()),
-            Either::Second(result) => result,
-        }
-    }
-
     /// Transmit the device's Source Capabilities
     ///
     /// Could be sent from a Source or Dual Role Device
@@ -1185,31 +1018,6 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         );
 
         let message = Message::new_with_data(header, Data::SourceCapabilities(source_capabilities.clone()));
-
-        self.transmit(message).await
-    }
-
-    /// Transmit the device's EPR Source Capabilities
-    ///
-    /// Could be sent from a Source or Dual Role Device
-    pub async fn transmit_epr_source_capabilities(
-        &mut self,
-        source_capabilities: &SourceCapabilities,
-    ) -> Result<(), ProtocolError> {
-        debug_assert!(matches!(self.default_header.port_power_role(), PowerRole::Source));
-
-        let pdos: heapless::Vec<_, 16> = source_capabilities.0.iter().cloned().collect();
-        let extended_payload = message::extended::Extended::EprSourceCapabilities(pdos);
-
-        let header = Header::new_extended(
-            self.default_header,
-            self.counters.tx_message,
-            ExtendedMessageType::EprSourceCapabilities,
-            0, // num_objects is 0 for extended messages
-        );
-
-        let mut message = Message::new(header);
-        message.payload = Some(Payload::Extended(extended_payload));
 
         self.transmit(message).await
     }
@@ -1299,18 +1107,6 @@ impl<DRIVER: Driver, TIMER: Timer> SourceProtocolLayer<DRIVER, TIMER> {
 
         self.receive_message_type(
             &[MessageType::Data(message::header::DataMessageType::Request)],
-            TimerType::SenderResponse,
-        )
-        .await
-    }
-
-    /// Wait for the sink to request a capability with an EPR_Request Message
-    pub async fn wait_for_epr_request(&mut self) -> Result<Message, ProtocolError> {
-        // Only sources await a sink power request
-        debug_assert!(matches!(self.default_header.port_power_role(), PowerRole::Source));
-
-        self.receive_message_type(
-            &[MessageType::Data(message::header::DataMessageType::EprRequest)],
             TimerType::SenderResponse,
         )
         .await

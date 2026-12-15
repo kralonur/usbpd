@@ -7,7 +7,7 @@ pub mod header;
 #[cfg(test)]
 mod epr_messages_test;
 
-use byteorder::{ByteOrder, LittleEndian};
+use super::{EPR_CAPABILITIES_OBJECTS, MSG_HEADER_SIZE};
 use header::{Header, MessageType};
 
 use crate::protocol_layer::message::extended::ExtendedHeader;
@@ -133,26 +133,24 @@ impl Message {
     pub fn parse_extended_payload(message_type: header::ExtendedMessageType, payload: &[u8]) -> extended::Extended {
         match message_type {
             header::ExtendedMessageType::ExtendedControl => {
-                if payload.len() >= 2 {
-                    extended::Extended::ExtendedControl(extended::extended_control::ExtendedControl(
-                        LittleEndian::read_u16(payload),
-                    ))
-                } else {
-                    extended::Extended::Unknown
-                }
+                extended::extended_control::ExtendedControl::from_bytes(payload)
+                    .map(extended::Extended::ExtendedControl)
+                    .unwrap_or(extended::Extended::Unknown)
             }
-            header::ExtendedMessageType::EprSourceCapabilities => extended::Extended::EprSourceCapabilities(
-                payload
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|buf| {
-                        crate::protocol_layer::message::data::source_capabilities::parse_raw_pdo(u32::from_le_bytes(
-                            *buf,
-                        ))
-                    })
-                    .collect(),
-            ),
+            header::ExtendedMessageType::EprSourceCapabilities => {
+                // PD 3.2 §6.5.18: one to eleven complete PDOs. Never truncate a
+                // partial offer or collect unbounded input into a fixed-size Vec.
+                let (objects, remainder) = payload.as_chunks::<4>();
+                if !remainder.is_empty() || !(1..=EPR_CAPABILITIES_OBJECTS).contains(&objects.len()) {
+                    return extended::Extended::Unknown;
+                }
+                extended::Extended::EprSourceCapabilities(
+                    objects
+                        .iter()
+                        .map(|buf| data::source_capabilities::parse_raw_pdo(u32::from_le_bytes(*buf)))
+                        .collect(),
+                )
+            }
             // Table 6.58: the PPSSDB is exactly 4 bytes.
             header::ExtendedMessageType::PpsStatus => match <[u8; 4]>::try_from(payload) {
                 Ok(block) => extended::Extended::PpsStatus(block),
@@ -177,7 +175,7 @@ impl Message {
         }
 
         let header = Header::from_bytes(&data[..2])?;
-        let ext_header = ExtendedHeader::from_bytes(&data[2..]);
+        let ext_header = ExtendedHeader::from_bytes(&data[2..])?;
 
         // Chunk payload starts after headers (2 + 2 = 4 bytes)
         let chunk_payload = &data[4..];
@@ -187,14 +185,18 @@ impl Message {
 
     /// Parse a message from a slice of bytes.
     pub fn from_bytes(data: &[u8]) -> Result<Self, ParseError> {
-        let header = Header::from_bytes(&data[..2])?;
-        let message = Self::new(header);
-        let payload = &data[2..];
+        let (header, payload) = data
+            .split_at_checked(MSG_HEADER_SIZE)
+            .ok_or(ParseError::InvalidLength {
+                expected: MSG_HEADER_SIZE,
+                found: data.len(),
+            })?;
+        let message = Self::new(Header::from_bytes(header)?);
 
         match message.header.message_type() {
             MessageType::Control(_) => Ok(message),
             MessageType::Extended(message_type) => {
-                let ext_header = ExtendedHeader::from_bytes(payload);
+                let ext_header = ExtendedHeader::from_bytes(payload)?;
                 let data_size = ext_header.data_size() as usize;
 
                 // Check if this is a true multi-chunk message that needs assembly
@@ -229,37 +231,10 @@ impl Message {
 
                 let payload_bytes = &payload[2..2 + data_size];
                 Ok(Self {
-                    payload: Some(Payload::Extended(match message_type {
-                        // A truncated ECDB is unsupported, never a parser panic.
-                        header::ExtendedMessageType::ExtendedControl if payload_bytes.len() >= 2 => {
-                            extended::Extended::ExtendedControl(extended::extended_control::ExtendedControl(
-                                LittleEndian::read_u16(payload_bytes),
-                            ))
-                        }
-                        header::ExtendedMessageType::EprSourceCapabilities => {
-                            extended::Extended::EprSourceCapabilities(
-                                payload_bytes
-                                    .as_chunks::<4>()
-                                    .0
-                                    .iter()
-                                    .map(|buf| {
-                                        crate::protocol_layer::message::data::source_capabilities::parse_raw_pdo(
-                                            u32::from_le_bytes(*buf),
-                                        )
-                                    })
-                                    .collect(),
-                            )
-                        }
-                        // Table 6.58: the PPSSDB is exactly 4 bytes.
-                        header::ExtendedMessageType::PpsStatus if data_size == 4 => extended::Extended::PpsStatus([
-                            payload_bytes[0],
-                            payload_bytes[1],
-                            payload_bytes[2],
-                            payload_bytes[3],
-                        ]),
-                        _ => extended::Extended::information(message_type, payload_bytes)
-                            .unwrap_or(extended::Extended::Unknown),
-                    })),
+                    payload: Some(Payload::Extended(Self::parse_extended_payload(
+                        message_type,
+                        payload_bytes,
+                    ))),
                     ..message
                 })
             }
