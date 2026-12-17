@@ -5,6 +5,7 @@
 pub mod chunked;
 pub mod extended_control;
 use byteorder::{ByteOrder, LittleEndian};
+pub use chunked::MAX_EXTENDED_MSG_CHUNK_LEN;
 use heapless::Vec;
 use proc_bitfield::bitfield;
 
@@ -174,6 +175,9 @@ bitfield! {
 }
 
 impl ExtendedHeader {
+    /// Size of the extended message header in bytes.
+    pub const SIZE: usize = core::mem::size_of::<u16>();
+
     /// Create a new, unchunked extended header for a given payload size.
     pub fn new(data_size: u16) -> Self {
         Self(0).with_data_size(data_size)
@@ -182,13 +186,13 @@ impl ExtendedHeader {
     /// Serialize the extended header into the buffer, returning bytes written.
     pub fn to_bytes(self, buf: &mut [u8]) -> usize {
         LittleEndian::write_u16(buf, self.0);
-        2
+        Self::SIZE
     }
 
     /// Parse an extended header from bytes.
     pub fn from_bytes(buf: &[u8]) -> Result<Self, super::ParseError> {
         let bytes = buf.first_chunk().ok_or(super::ParseError::InvalidLength {
-            expected: crate::protocol_layer::EXT_HEADER_SIZE,
+            expected: Self::SIZE,
             found: buf.len(),
         })?;
         Ok(Self(u16::from_le_bytes(*bytes)))

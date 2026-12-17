@@ -35,12 +35,12 @@ use crate::timers::{Timer, TimerType};
 const MAX_MESSAGE_SIZE: usize = 272;
 
 /// Size of the message header in bytes.
-const MSG_HEADER_SIZE: usize = 2;
+const MSG_HEADER_SIZE: usize = Header::SIZE;
 
 /// Size of the extended message header in bytes.
-const EXT_HEADER_SIZE: usize = 2;
+const EXT_HEADER_SIZE: usize = message::extended::ExtendedHeader::SIZE;
 /// Bytes per chunk (PD 3.2 §6.12.2).
-const CHUNK_DATA_SIZE: usize = message::extended::chunked::MAX_EXTENDED_MSG_CHUNK_LEN;
+const CHUNK_DATA_SIZE: usize = message::extended::MAX_EXTENDED_MSG_CHUNK_LEN;
 /// Maximum PDO count in EPR capability messages (PD 3.2 §6.5.18).
 const EPR_CAPABILITIES_OBJECTS: usize = 11;
 

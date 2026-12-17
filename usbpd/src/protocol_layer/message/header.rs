@@ -40,6 +40,9 @@ bitfield! {
 }
 
 impl Header {
+    /// Size of the PD message header in bytes.
+    pub const SIZE: usize = core::mem::size_of::<u16>();
+
     /// Create a header template with the given attributes.
     pub fn new_template(
         port_data_role: DataRole,
@@ -106,7 +109,7 @@ impl Header {
     /// Parse a header from its binary representation.
     pub fn from_bytes(buf: &[u8]) -> Result<Self, ParseError> {
         let bytes = buf.try_into().map_err(|_| ParseError::InvalidLength {
-            expected: super::super::MSG_HEADER_SIZE,
+            expected: Self::SIZE,
             found: buf.len(),
         })?;
         let header = Header(u16::from_le_bytes(bytes));
@@ -118,7 +121,7 @@ impl Header {
     /// Serialize the header to its binary representation.
     pub fn to_bytes(self, buf: &mut [u8]) -> usize {
         LittleEndian::write_u16(buf, self.0);
-        2
+        Self::SIZE
     }
 
     /// Extract the message type that the header encodes.

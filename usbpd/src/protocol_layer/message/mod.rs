@@ -7,9 +7,9 @@ pub mod header;
 #[cfg(test)]
 mod epr_messages_test;
 
-use super::{EPR_CAPABILITIES_OBJECTS, MSG_HEADER_SIZE};
 use header::{Header, MessageType};
 
+use super::EPR_CAPABILITIES_OBJECTS;
 use crate::protocol_layer::message::extended::ExtendedHeader;
 
 /// Errors that can occur during message/header parsing.
@@ -185,12 +185,10 @@ impl Message {
 
     /// Parse a message from a slice of bytes.
     pub fn from_bytes(data: &[u8]) -> Result<Self, ParseError> {
-        let (header, payload) = data
-            .split_at_checked(MSG_HEADER_SIZE)
-            .ok_or(ParseError::InvalidLength {
-                expected: MSG_HEADER_SIZE,
-                found: data.len(),
-            })?;
+        let (header, payload) = data.split_at_checked(Header::SIZE).ok_or(ParseError::InvalidLength {
+            expected: Header::SIZE,
+            found: data.len(),
+        })?;
         let message = Self::new(Header::from_bytes(header)?);
 
         match message.header.message_type() {
