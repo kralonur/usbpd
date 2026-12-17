@@ -1066,49 +1066,47 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
             State::Query(power_source, query) => {
                 // Send the request, run SenderResponseTimer, return to Ready on the
                 // answer or the timeout (sections 9.2.9.1.1, 9.2.14.1.1, 9.2.16.1.1).
-                let (control, answer) = match query {
+                let (request, answer) = match query {
                     PartnerQuery::SinkCapabilities => (
-                        Some(ControlMessageType::GetSinkCap),
+                        self.protocol_layer.control_message(ControlMessageType::GetSinkCap),
                         MessageType::Data(DataMessageType::SinkCapabilities),
                     ),
-                    PartnerQuery::DiscoverIdentity => {
+                    PartnerQuery::DiscoverIdentity => (
                         self.protocol_layer
-                            .transmit_structured_vdm(DISCOVER_IDENTITY | self.partner_svdm_version)
-                            .await?;
-                        (None, MessageType::Data(DataMessageType::VendorDefined))
-                    }
+                            .structured_vdm(DISCOVER_IDENTITY | self.partner_svdm_version),
+                        MessageType::Data(DataMessageType::VendorDefined),
+                    ),
                     PartnerQuery::SourceCapabilitiesExtended => (
-                        Some(ControlMessageType::GetSourceCapExtended),
+                        self.protocol_layer
+                            .control_message(ControlMessageType::GetSourceCapExtended),
                         MessageType::Extended(ExtendedMessageType::SourceCapabilitiesExtended),
                     ),
                     PartnerQuery::Revision => (
-                        Some(ControlMessageType::GetRevision),
+                        self.protocol_layer.control_message(ControlMessageType::GetRevision),
                         MessageType::Data(DataMessageType::Revision),
                     ),
-                    PartnerQuery::ManufacturerInfo => {
-                        self.protocol_layer.transmit_get_manufacturer_info().await?;
-                        (None, MessageType::Extended(ExtendedMessageType::ManufacturerInfo))
-                    }
+                    PartnerQuery::ManufacturerInfo => (
+                        self.protocol_layer.get_manufacturer_info(),
+                        MessageType::Extended(ExtendedMessageType::ManufacturerInfo),
+                    ),
                     PartnerQuery::SourceInfo => (
-                        Some(ControlMessageType::GetSourceInfo),
+                        self.protocol_layer.control_message(ControlMessageType::GetSourceInfo),
                         MessageType::Data(DataMessageType::SourceInfo),
                     ),
                     PartnerQuery::Status => (
-                        Some(ControlMessageType::GetStatus),
+                        self.protocol_layer.control_message(ControlMessageType::GetStatus),
                         MessageType::Extended(ExtendedMessageType::Status),
                     ),
-                    PartnerQuery::BatteryCapabilities(reference) => {
-                        self.protocol_layer.transmit_get_battery_cap(*reference).await?;
-                        (None, MessageType::Extended(ExtendedMessageType::BatteryCapabilities))
-                    }
-                    PartnerQuery::BatteryStatus(reference) => {
-                        self.protocol_layer.transmit_get_battery_status(*reference).await?;
-                        (None, MessageType::Data(DataMessageType::BatteryStatus))
-                    }
+                    PartnerQuery::BatteryCapabilities(reference) => (
+                        self.protocol_layer.get_battery_cap(*reference),
+                        MessageType::Extended(ExtendedMessageType::BatteryCapabilities),
+                    ),
+                    PartnerQuery::BatteryStatus(reference) => (
+                        self.protocol_layer.get_battery_status(*reference),
+                        MessageType::Data(DataMessageType::BatteryStatus),
+                    ),
                 };
-                if let Some(control) = control {
-                    self.protocol_layer.transmit_control_message(control).await?;
-                }
+                self.protocol_layer.transmit(request).await?;
                 let result = self
                     .protocol_layer
                     .receive_message_type(
@@ -1174,7 +1172,8 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
                 State::Ready(power_source, false)
             }
             State::SendVdmNak(power_source, nak) => {
-                self.protocol_layer.transmit_structured_vdm(*nak).await?;
+                let message = self.protocol_layer.structured_vdm(*nak);
+                self.protocol_layer.transmit(message).await?;
                 State::Ready(*power_source, false)
             }
             State::SendNotSupported(power_source) => {

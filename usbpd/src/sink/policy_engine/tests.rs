@@ -1867,7 +1867,8 @@ async fn deferred_query_returns_to_ready_without_using_a_message_id() {
         [(PartnerQuery::ManufacturerInfo, QueryOutcome::Deferred)]
     );
     std::assert!(engine.protocol_layer.driver().tx.is_empty());
-    engine.protocol_layer.transmit_get_manufacturer_info().await.unwrap();
+    let request = engine.protocol_layer.get_manufacturer_info();
+    engine.protocol_layer.transmit(request).await.unwrap();
     std::assert_eq!((engine.protocol_layer.driver().tx[0][1] >> 1) & 7, 0);
 }
 

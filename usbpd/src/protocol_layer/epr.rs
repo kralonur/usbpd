@@ -23,9 +23,8 @@ use crate::timers::{Timer, TimerType};
 
 impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
     /// Request EPR source capabilities (EPR_Get_SourceCap extended control message).
-    pub async fn transmit_epr_source_cap_request(&mut self) -> Result<(), ProtocolError> {
+    pub fn transmit_epr_source_cap_request(&mut self) -> impl Future<Output = Result<(), ProtocolError>> {
         self.transmit_extended_control_message(ExtendedControlMessageType::EprGetSourceCap)
-            .await
     }
 
     /// Transmit the device's EPR Source Capabilities
@@ -55,7 +54,11 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
     }
 
     /// Transmit an EPR mode data message.
-    pub async fn transmit_epr_mode(&mut self, action: epr_mode::Action, data: u8) -> Result<(), ProtocolError> {
+    pub fn transmit_epr_mode(
+        &mut self,
+        action: epr_mode::Action,
+        data: u8,
+    ) -> impl Future<Output = Result<(), ProtocolError>> {
         let header = Header::new_data(
             self.default_header,
             self.counters.tx_message,
@@ -67,7 +70,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             .with_action(action)
             .with_data(data);
 
-        self.transmit(Message::new_with_data(header, Data::EprMode(mdo))).await
+        self.transmit(Message::new_with_data(header, Data::EprMode(mdo)))
     }
 
     /// Transmit EPR sink capabilities in response to EPR_Get_Sink_Cap.
