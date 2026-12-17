@@ -1,9 +1,8 @@
 //! # Library for USB PD
 //!
-//! Modeled after the Universal Serial Bus Power Delivery Specification: USB PD R3.2 v1.1 (2024/10).
+//! Modeled after the [USB Power Delivery Specification, Release 3.3, Version 1.0 (October 2026)](https://usb.org/document-library/usb-power-delivery).
 //!
-//! "PD 3.2" refers to the Universal Serial Bus Power Delivery Specification,
-//! Revision 3.2, Version 1.1 (2024/10), unless a later version is specified.
+//! Unless otherwise noted, section, table and figure numbers refer to this release.
 //!
 //! The library implements:
 //! - A policy engine for each supported mode,
@@ -87,7 +86,7 @@ pub mod _20millivolts_mod {
 }
 
 /// Defines a unit for electric potential in 25 mV steps.
-/// Used by AVS (Adjustable Voltage Supply) per PD 3.2 Tab. 6.26.
+/// Used by AVS (Adjustable Voltage Supply) per PD 3.3 Table 6.22.
 pub mod _25millivolts_mod {
     unit! {
         system: uom::si;

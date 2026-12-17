@@ -1,6 +1,6 @@
 //! EPR extended message payloads.
 //!
-//! Serialization of EPR source/sink capability lists, per PD 3.2 Sec. 6.5.15.
+//! Serialization of EPR source/sink capability lists, per PD 3.3 sections 6.5.18 and 6.5.19.
 
 use byteorder::{ByteOrder, LittleEndian};
 use heapless::Vec;
@@ -44,7 +44,7 @@ impl PdoRaw for SinkPowerDataObject {
 pub(crate) fn parse_pdos<Pdo, const N: usize>(payload: &[u8], decode: impl Fn(u32) -> Pdo) -> Option<Vec<Pdo, N>> {
     use crate::protocol_layer::message::data::sink_capabilities::MAX_CAPABILITIES_LEN;
 
-    // PD 3.2 §6.5.18: one to eleven complete PDOs. Never truncate a partial
+    // PD 3.3 §6.5.18: one to eleven complete PDOs. Never truncate a partial
     // offer or collect unbounded input into a fixed-size Vec.
     let (objects, remainder) = payload.as_chunks::<4>();
     if !remainder.is_empty() || !(1..=MAX_CAPABILITIES_LEN.min(N)).contains(&objects.len()) {

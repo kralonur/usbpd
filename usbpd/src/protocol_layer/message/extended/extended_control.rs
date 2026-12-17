@@ -1,6 +1,6 @@
 //! Definitions of extended control message content.
 //!
-//! Per PD 3.2 Sec. 6.5.14.
+//! Per PD 3.3 Sec. 6.5.17.
 
 use byteorder::{ByteOrder, LittleEndian};
 use proc_bitfield::bitfield;
@@ -11,15 +11,15 @@ use proc_bitfield::bitfield;
 pub enum ExtendedControlMessageType {
     /// Get capabilities offered by a source in EPR mode.
     ///
-    /// Per PD 3.2 Sec. 6.5.14.1.
+    /// Per PD 3.3 Sec. 6.5.17.1.
     EprGetSourceCap,
     /// Get capabilities offered by a sink in EPR mode.
     ///
-    /// Per PD 3.2 Sec. 6.5.14.2.
+    /// Per PD 3.3 Sec. 6.5.17.2.
     EprGetSinkCap,
     /// The EPR keep-alive message may be sent by a sink operating in EPR mode to meet the requirement for periodic traffic.
     ///
-    /// Per PD 3.2 Sec. 6.5.14.3.
+    /// Per PD 3.3 Sec. 6.5.17.3.
     EprKeepAlive,
     /// The EPR keep-alive ack message shall be sent by a source operating in EPR mode in response to an [`Self::EprKeepAlive`] message.
     EprKeepAliveAck,
@@ -39,7 +39,7 @@ impl From<ExtendedControlMessageType> for u8 {
 impl TryFrom<u8> for ExtendedControlMessageType {
     type Error = ();
 
-    /// Per PD 3.2 Tab. 6.67, all values not explicitly defined are `Reserved` and Shall Not be used.
+    /// Table 6.72 defines types 0 and 5..255 as Invalid.
     fn try_from(value: u8) -> Result<Self, Self::Error> {
         match value {
             1 => Ok(ExtendedControlMessageType::EprGetSourceCap),
@@ -61,7 +61,7 @@ bitfield!(
     pub struct ExtendedControl(pub u16): Debug, FromStorage, IntoStorage {
         /// Payload, shall be set to zero when not used.
         pub data: u8 @ 8..=15,
-        /// The extended control message type. Reserved values fail to parse (per PD 3.2 Tab. 6.67) and
+        /// The extended control message type. Invalid values fail to parse (per PD 3.3 Table 6.72) and
         /// message consumers answer `Extended::Unknown` with `Not_Supported`.
         pub try_message_type: u8 [try_get ExtendedControlMessageType] @ 0..=7,
     }

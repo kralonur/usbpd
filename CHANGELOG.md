@@ -5,7 +5,14 @@ All notable changes to the `usbpd` and `usbpd-traits` crates are documented here
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Fork migration
+## [Unreleased] — `usbpd` 4.0.0 and `usbpd-traits` 3.0.0
+
+These fork versions reflect breaking changes from the published crates.
+Update exhaustive matches for new protocol variants and for
+`DriverTxError::Deferred` and `DriverTxError::NotAcknowledged`. The fork also
+changes EPR enum payloads and VDM discriminants to match the wire format.
+
+### Fork migration
 
 Based on [upstream 3.1 at 97001b0](https://github.com/elagil/usbpd/commit/97001b00009f83b5b0cbd9a0de168a46c1888d3f).
 The fork retains its extended driver hooks, wire validation, sink policy and timing.

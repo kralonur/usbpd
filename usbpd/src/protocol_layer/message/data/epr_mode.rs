@@ -1,6 +1,6 @@
 //! Definitions of EPR mode data message content.
 //!
-//! Per PD 3.2 Sec. 6.4.10.
+//! Per PD 3.3 Sec. 6.4.9.
 use proc_bitfield::bitfield;
 
 /// Possible actions, encoded in the EPR mode data object.
@@ -50,7 +50,7 @@ impl From<u8> for Action {
 bitfield! {
     /// The EPR mode data object that encodes an action, as well as corresponding payload data.
     ///
-    /// Per PD 3.2 Tab. 6.50.
+    /// Per PD 3.3 Table 6.28.
     #[derive(Clone, Copy, PartialEq, Eq)]
     #[cfg_attr(feature = "defmt", derive(defmt::Format))]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

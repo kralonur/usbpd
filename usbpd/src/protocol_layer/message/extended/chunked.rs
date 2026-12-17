@@ -3,7 +3,7 @@
 //! USB PD 3.0+ supports extended messages that can exceed the maximum packet size.
 //! These messages are split into chunks of up to 26 bytes each.
 //!
-//! Per PD 3.2 Sec. 6.13.
+//! Per PD 3.3 Sec. 9.1.2.1.
 
 use heapless::Vec;
 
@@ -212,7 +212,7 @@ impl ChunkedMessageAssembler {
             return Err(ParseError::Other("Unexpected chunk number"));
         }
 
-        // Validate chunk size (should never exceed 26 bytes per PD 3.2)
+        // Validate chunk size (26 bytes maximum per PD 3.3 Table 6.74).
         if chunk_data.len() > MAX_EXTENDED_MSG_CHUNK_LEN {
             return Err(ParseError::ChunkOverflow(chunk_data.len(), MAX_EXTENDED_MSG_CHUNK_LEN));
         }

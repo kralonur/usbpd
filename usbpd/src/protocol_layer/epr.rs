@@ -1,6 +1,6 @@
 //! EPR protocol layer extensions.
 //!
-//! Transmission and reception of EPR messages, per PD 3.2 Sec. 6.5.15 and 6.4.9.
+//! Transmission and reception of EPR messages, per PD 3.3 sections 6.4.8, 6.5.18 and 6.5.19.
 //! Implemented as `impl` blocks on the protocol layer types to keep the shared
 //! files free of EPR logic.
 
@@ -23,9 +23,8 @@ use crate::timers::{Timer, TimerType};
 
 impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
     /// Request EPR source capabilities (EPR_Get_SourceCap extended control message).
-    pub async fn transmit_epr_source_cap_request(&mut self) -> Result<(), ProtocolError> {
+    pub fn transmit_epr_source_cap_request(&mut self) -> impl Future<Output = Result<(), ProtocolError>> {
         self.transmit_extended_control_message(ExtendedControlMessageType::EprGetSourceCap)
-            .await
     }
 
     /// Transmit the device's EPR Source Capabilities
@@ -55,7 +54,11 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
     }
 
     /// Transmit an EPR mode data message.
-    pub async fn transmit_epr_mode(&mut self, action: epr_mode::Action, data: u8) -> Result<(), ProtocolError> {
+    pub fn transmit_epr_mode(
+        &mut self,
+        action: epr_mode::Action,
+        data: u8,
+    ) -> impl Future<Output = Result<(), ProtocolError>> {
         let header = Header::new_data(
             self.default_header,
             self.counters.tx_message,
@@ -67,19 +70,19 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             .with_action(action)
             .with_data(data);
 
-        self.transmit(Message::new_with_data(header, Data::EprMode(mdo))).await
+        self.transmit(Message::new_with_data(header, Data::EprMode(mdo)))
     }
 
     /// Transmit EPR sink capabilities in response to EPR_Get_Sink_Cap.
     ///
-    /// Per PD 3.2 Sec. 8.3.3.3.10, sinks respond to EPR_Get_Sink_Cap
+    /// Per PD 3.3 Sec. 9.2.4.10, sinks respond to EPR_Get_Sink_Cap
     /// messages with an EPR_Sink_Capabilities message.
     pub async fn transmit_epr_sink_capabilities(
         &mut self,
         capabilities: SinkCapabilities,
     ) -> Result<(), ProtocolError> {
         let mut block = [0; EPR_CAPABILITIES_OBJECTS * core::mem::size_of::<u32>()];
-        let size = capabilities.to_bytes(&mut block);
+        let size = capabilities.for_transmission().to_bytes(&mut block);
         if size == 0 {
             return Err(ProtocolError::UnexpectedMessage);
         }
@@ -109,7 +112,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
     }
 
     /// Wait for and acknowledge the requested next Chunk, without feeding a
-    /// Chunk Request into the received-data assembler (section 6.12.2.1.1).
+    /// Chunk Request into the received-data assembler (section 9.1.2.1.3.8).
     async fn receive_epr_sink_chunk_request(&mut self, chunk: u8) -> Result<(), ProtocolError> {
         let receive = async {
             loop {
@@ -156,7 +159,7 @@ impl<DRIVER: Driver, TIMER: Timer> SourceProtocolLayer<DRIVER, TIMER> {
 ///
 /// Checks the raw RDO for spec compliance:
 /// - unchunked extended messages bit must not be set,
-/// - for an AVS RDO (requested PDO is an EPR AVS APDO, per PD 3.2 Tab. 6.26), the voltage
+/// - for an AVS RDO (requested PDO is an EPR AVS APDO, per PD 3.3 Table 6.22), the voltage
 ///   LSB two bits must be zero.
 pub(super) fn validate_epr_request(epr: &EprRequestDataObject) -> Result<(), TxError> {
     let rdo_bits = epr.rdo;

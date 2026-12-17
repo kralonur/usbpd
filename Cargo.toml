@@ -11,7 +11,7 @@ repository = "https://github.com/elagil/usbpd"
 license = "MIT"
 
 [workspace.dependencies]
-usbpd-traits = { version = "2.1.0", path = "./usbpd-traits" }
+usbpd-traits = { version = "3.0.0", path = "./usbpd-traits" }
 proc-bitfield = "0.5.3"
 byteorder = { version = "1.5.1", default-features = false }
 heapless = "0.9.4"

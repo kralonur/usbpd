@@ -1,6 +1,6 @@
 //! EPR source capability handling.
 //!
-//! EPR AVS PDO and EPR Capabilities Message evaluation, per PD 3.2 Sec. 6.4.1.4.5 and Sec. 6.5.15.1.
+//! EPR AVS PDO and EPR Capabilities Message evaluation, per PD 3.3 Sec. 6.4.1.3.11 and Sec. 6.5.18.
 
 use proc_bitfield::bitfield;
 use uom::si::electric_potential::decivolt;
@@ -9,7 +9,7 @@ use uom::si::power::watt;
 use crate::units::{ElectricPotential, Power};
 
 bitfield! {
-    /// EPR adjustable voltage supply (AVS), per PD 3.2 Sec. 6.4.1.4.5.
+    /// EPR adjustable voltage supply (AVS), per PD 3.3 Sec. 6.4.1.3.11.
     #[derive(Clone, Copy, PartialEq, Eq)]
     #[cfg_attr(feature = "defmt", derive(defmt::Format))]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -58,7 +58,7 @@ impl SourceCapabilities {
 
     /// Check if this is an EPR capabilities message (has PDOs at position 8+).
     ///
-    /// Per PD 3.2 Sec. 6.5.15.1, EPR Capabilities Messages have
+    /// Per PD 3.3 Sec. 6.5.18, EPR Capabilities Messages have
     /// SPR PDOs in positions 1-7 and EPR PDOs starting at position 8.
     pub fn is_epr_capabilities(&self) -> bool {
         self.0.len() > 7
@@ -66,7 +66,7 @@ impl SourceCapabilities {
 
     /// Get EPR PDOs (positions 8+).
     ///
-    /// Per PD 3.2 Sec. 6.5.15.1:
+    /// Per PD 3.3 Sec. 6.5.18:
     /// - EPR (A)PDOs start at Data Object position 8
     /// - Only valid in EPR Capabilities Messages
     ///
@@ -77,11 +77,10 @@ impl SourceCapabilities {
 
     /// Check if any EPR PDO is in invalid position (1-7).
     ///
-    /// Per PD 3.2 Sec. 8.3.3.3.8:
-    /// "In EPR Mode and An EPR_Source_Capabilities Message is received with
-    /// an EPR (A)PDO in object positions 1..7" -> Hard Reset
+    /// In EPR Mode, an EPR PDO or APDO in the first seven positions of
+    /// EPR_Source_Capabilities requires a Hard Reset (PD 3.3 Sec. 9.2.4.8).
     ///
-    /// EPR (A)PDOs per PD 3.2 Sec. 6.5.15.1:
+    /// EPR (A)PDOs per PD 3.3 Sec. 6.5.18:
     /// - Fixed Supply PDOs offering 28 V, 36 V, or 48 V (voltage > 20 V)
     /// - EPR AVS APDOs
     pub fn has_epr_pdo_in_spr_positions(&self) -> bool {

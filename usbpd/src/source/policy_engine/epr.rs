@@ -1,6 +1,6 @@
 //! Source EPR policy engine states.
 //!
-//! Per PD 3.2 Sec. 8.3.3.26 (Source EPR Mode Entry/Exit).
+//! Per PD 3.3 Sec. 9.2.27 (Source EPR Mode Entry/Exit).
 //! Everything EPR-specific in the source policy engine lives here.
 //! The shared state machine only references this module through gated arms.
 
@@ -18,7 +18,7 @@ use crate::timers::Timer;
 
 /// Source EPR policy engine states.
 ///
-/// PD 3.2 Sec. 8.3.3.26.1/3 Source EPR Mode Entry/Exit.
+/// PD 3.3 sections 9.2.27.1 and 9.2.27.3: Source EPR Mode entry and exit.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(crate) enum EprState {
@@ -46,14 +46,14 @@ pub(super) async fn execute_epr_state<DRIVER: Driver, TIMER: Timer, DPM: SourceD
     state: EprState,
 ) -> Result<State, Error> {
     match state {
-        // PD 3.2 Sec. 8.3.3.26.1.1 (PE_SRC_Evaluate_EPR_Mode_Entry):
+        // PD 3.3 Sec. 9.2.27.1.1 (PE_SRC_Evaluate_EPR_Mode_Entry):
         EprState::Entry => match source.device_policy_manager.epr_capable() {
             true => Ok(State::EprMode(EprState::EntryAck)),
             false => Ok(State::EprMode(EprState::EntryFailed(
                 epr_mode::DataEnterFailed::SourceUnableToEnterEprMode.into(),
             ))),
         },
-        // PD 3.2 Sec. 8.3.3.26.1.2 (PE_SRC_EPR_Mode_Entry_Ack):
+        // PD 3.3 Sec. 9.2.27.1.2 (PE_SRC_EPR_Mode_Entry_Ack):
         EprState::EntryAck => {
             source
                 .protocol_layer
@@ -69,7 +69,7 @@ pub(super) async fn execute_epr_state<DRIVER: Driver, TIMER: Timer, DPM: SourceD
                 (true, _) => Ok(State::EprMode(EprState::EvaluateCable)),
             }
         }
-        // PD 3.2 Sec. 8.3.3.26.1.3 (PE_SRC_EPR_Mode_Discover_Cable):
+        // PD 3.3 Sec. 9.2.27.1.3 (PE_SRC_EPR_Mode_Discover_Cable):
         EprState::DiscoverCable => {
             if source.vconn_source {
                 // FIXME: Discovery is done implicitly through DPM right now,
@@ -81,7 +81,7 @@ pub(super) async fn execute_epr_state<DRIVER: Driver, TIMER: Timer, DPM: SourceD
                 )))
             }
         }
-        // PD 3.2 Sec. 8.3.3.26.1.4 (PE_SRC_EPR_Mode_Evaluate_Cable_EPR):
+        // PD 3.3 Sec. 9.2.27.1.4 (PE_SRC_EPR_Mode_Evaluate_Cable_EPR):
         EprState::EvaluateCable => {
             if source.device_policy_manager.epr_cable_good() {
                 Ok(State::EprMode(EprState::EntrySucceeded))
@@ -91,7 +91,7 @@ pub(super) async fn execute_epr_state<DRIVER: Driver, TIMER: Timer, DPM: SourceD
                 )))
             }
         }
-        // PD 3.2 Sec. 8.3.3.26.1.5 (PE_SRC_EPR_Mode_Entry_Succeeded):
+        // PD 3.3 Sec. 9.2.27.1.5 (PE_SRC_EPR_Mode_Entry_Succeeded):
         EprState::EntrySucceeded => {
             source
                 .protocol_layer
@@ -101,7 +101,7 @@ pub(super) async fn execute_epr_state<DRIVER: Driver, TIMER: Timer, DPM: SourceD
             source.mode = Mode::Epr;
             Ok(State::SendCapabilities)
         }
-        // PD 3.2 Sec. 8.3.3.26.1.6 (PE_SRC_EPR_Mode_Entry_Failed):
+        // PD 3.3 Sec. 9.2.27.1.6 (PE_SRC_EPR_Mode_Entry_Failed):
         EprState::EntryFailed(data) => {
             source
                 .protocol_layer
@@ -109,7 +109,7 @@ pub(super) async fn execute_epr_state<DRIVER: Driver, TIMER: Timer, DPM: SourceD
                 .await?;
             Ok(State::Ready)
         }
-        // PD 3.2 Sec. 8.3.3.26.3.1 (PE_SRC_Send_EPR_Mode_Exit):
+        // PD 3.3 Sec. 9.2.27.3.1 (PE_SRC_Send_EPR_Mode_Exit):
         EprState::SendExit => {
             source
                 .protocol_layer
@@ -119,7 +119,7 @@ pub(super) async fn execute_epr_state<DRIVER: Driver, TIMER: Timer, DPM: SourceD
             source.mode = Mode::Spr;
             Ok(State::SendCapabilities)
         }
-        // PD 3.2 Sec. 8.3.3.26.3.2 (PE_SRC_EPR_Mode_Exit_Received):
+        // PD 3.3 Sec. 9.2.27.3.2 (PE_SRC_EPR_Mode_Exit_Received):
         EprState::ExitReceived => {
             source.mode = Mode::Spr;
             // FIXME: Clear EPR headers
@@ -161,7 +161,7 @@ pub(super) async fn get_epr_source_capabilities<DRIVER: Driver, TIMER: Timer>(
     match message.payload {
         Some(Payload::Extended(Extended::EprSourceCapabilities(cap))) => Ok(SourceCapabilities(cap)),
         // A malformed payload is a protocol violation.
-        // The caller's UnexpectedMessage handler (PD 3.2 Sec. 6.6.2) transitions to Soft Reset.
+        // The caller's UnexpectedMessage handler (PD 3.3 Sec. 7.1.1) transitions to Soft Reset.
         _ => Err(Error::Protocol(ProtocolError::UnexpectedMessage)),
     }
 }

@@ -1,6 +1,6 @@
 //! Definitions for a USB PD message header.
 //!
-//! Per PD 3.2 Sec. 6.2.1.1.
+//! Per PD 3.3 Sec. 6.2.1.
 use core::convert::TryFrom;
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -34,7 +34,7 @@ bitfield! {
         pub spec_revision: u8 [try_get SpecificationRevision, set SpecificationRevision] @ 6..=7,
         /// The port's data role (0 -> UFP, 1 -> DFP).
         pub port_data_role: bool [get DataRole, set DataRole] @ 5,
-        /// The type of message being sent. See PD 3.2 Sec. 6.2.1.1.8 for details
+        /// The type of message being sent. See PD 3.3 Sec. 6.2.1 for details
         pub message_type_raw: u8 @ 0..=4,
     }
 }
@@ -137,7 +137,7 @@ impl Header {
     }
 }
 
-/// PD specification revision (PD 3.2 Sec. 1.4 Terms and Abbreviations).
+/// PD specification revision (PD 3.3 Sec. 6.1.3 and Table 6.2).
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[allow(non_camel_case_types)]
@@ -176,11 +176,11 @@ impl From<SpecificationRevision> for u8 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum MessageType {
-    /// A control message, as defined in [6.3].
+    /// A control message, as defined in section 6.3.
     Control(ControlMessageType),
-    /// A data message, as defined in [6.4].
+    /// A data message, as defined in section 6.4.
     Data(DataMessageType),
-    /// A data message, as defined in [6.5].
+    /// An extended message, as defined in section 6.5.
     Extended(ExtendedMessageType),
 }
 

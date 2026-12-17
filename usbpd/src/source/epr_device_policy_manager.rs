@@ -1,6 +1,6 @@
 //! The EPR source device policy manager extensions.
 //!
-//! Per PD 3.2 Sec. 8.3.3.26.
+//! Per PD 3.3 Sec. 9.2.27.
 
 use crate::protocol_layer::message::data::source_capabilities::SourceCapabilities;
 

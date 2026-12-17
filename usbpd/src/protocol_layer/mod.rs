@@ -39,7 +39,7 @@ const MAX_MESSAGE_SIZE: usize = 272;
 
 /// Capacity of the pending received-message queue.
 ///
-/// Overflow indicates a misbehaving peer. Per PD 3.2 Sec. 6.12.2.2. If full drop oldest message per PD 3.2 Sec. 6.11.
+/// On overflow this implementation drops the oldest parked message.
 const PENDING_RX_CAPACITY: usize = 2;
 
 /// Size of the message header in bytes.
@@ -47,9 +47,9 @@ const MSG_HEADER_SIZE: usize = Header::SIZE;
 
 /// Size of the extended message header in bytes.
 const EXT_HEADER_SIZE: usize = message::extended::ExtendedHeader::SIZE;
-/// Bytes per chunk (PD 3.2 §6.12.2).
+/// Bytes per chunk (MaxExtendedMsgChunkLen, PD 3.3 Table 6.74).
 const CHUNK_DATA_SIZE: usize = message::extended::MAX_EXTENDED_MSG_CHUNK_LEN;
-/// Maximum PDO count in EPR capability messages (PD 3.2 §6.5.18).
+/// Maximum PDO count in EPR capability messages (PD 3.3 §6.5.18).
 #[cfg(feature = "epr")]
 const EPR_CAPABILITIES_OBJECTS: usize = 11;
 
@@ -113,7 +113,7 @@ pub enum TxError {
     /// unchunked_extended_messages_supported must be false (library uses chunked mode).
     #[error("unchunked extended messages not supported")]
     UnchunkedExtendedMessagesNotSupported,
-    /// AVS voltage LSB 2 bits must be zero per USB PD 3.2 Table 6.26.
+    /// AVS voltage LSB 2 bits must be zero per USB PD 3.3 Table 6.22.
     #[error("AVS voltage alignment invalid")]
     AvsVoltageAlignmentInvalid,
 }
@@ -143,7 +143,7 @@ impl Default for Counters {
 
 /// Queue of messages received while this port was awaiting GoodCRC for its own transmission.
 ///
-/// Per PD 3.2 Sec. 6.12.2.3.1 the receive state machine runs concurrently, so messages are acknowledged and stored for
+/// Per PD 3.3 Sec. 9.1.2.3.1 the receive state machine runs concurrently, so messages are acknowledged and stored for
 /// later delivery instead of being dropped.
 #[derive(Debug, Default)]
 struct PendingRx<const N: usize> {
@@ -152,7 +152,7 @@ struct PendingRx<const N: usize> {
 }
 
 impl<const N: usize> PendingRx<N> {
-    /// Park a message, dropping the oldest one on overflow (per PD 3.2 Sec. 6.11).
+    /// Park a message, dropping the oldest one on overflow.
     fn push(&mut self, message: Message) {
         if self.queue.is_full() {
             _ = self.queue.pop_front();
@@ -166,7 +166,7 @@ impl<const N: usize> PendingRx<N> {
         self.queue.pop_front()
     }
 
-    /// Discard all parked messages (per PD 3.2 Sec. 6.12.2.3.2, layer reset for receive).
+    /// Discard all parked messages when resetting the receive layer (PD 3.3 Sec. 9.1.2.3.2).
     fn clear(&mut self) {
         self.queue.clear();
     }
@@ -388,7 +388,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
     ///
     /// This catches common mistakes when constructing messages:
     /// - unchunked_extended_messages_supported should always be false
-    /// - AVS voltage LSB 2 bits should be zero (per PD 3.2 Tab. 6.26)
+    /// - AVS voltage LSB 2 bits should be zero (per PD 3.3 Table 6.22)
     ///
     /// Only validates outgoing messages - never called when parsing received data.
     /// Returns an error if validation fails, allowing the caller to handle it appropriately.
@@ -613,7 +613,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
                     if self.handle_rx_ack(&tmp_message).await? {
                         continue; // Retransmission
                     }
-                    // Table 6.48: Chunk Number 10..15 is Invalid; ignore the Message.
+                    // Table 6.57: Chunk Number 10..15 is Invalid; ignore the Message.
                     if chunk_number > 9 {
                         continue;
                     }
@@ -779,7 +779,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
 
     /// Perform a hard-reset procedure.
     ///
-    // See spec, [6.7.1.1]
+    /// See PD 3.3 Sec. 9.1.2.4.
     pub async fn hard_reset(&mut self) -> Result<(), ProtocolError> {
         self.reset();
 
@@ -810,19 +810,25 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         self.driver.wait_for_vbus().await
     }
 
-    /// Transmit a control message of the provided type.
-    pub async fn transmit_control_message(&mut self, message_type: ControlMessageType) -> Result<(), ProtocolError> {
-        let message = Message::new(Header::new_control(
+    // Build messages synchronously and return the transmit future directly.
+    // An async wrapper per message adds nested states to the policy engine.
+    pub fn control_message(&self, message_type: ControlMessageType) -> Message {
+        Message::new(Header::new_control(
             self.default_header,
             self.counters.tx_message,
             message_type,
-        ));
-
-        self.transmit(message).await
+        ))
     }
 
-    /// Send one SOP Structured VDM made of its VDM Header alone (Table 6.33).
-    pub async fn transmit_structured_vdm(&mut self, vdm: u32) -> Result<(), ProtocolError> {
+    pub fn transmit_control_message(
+        &mut self,
+        message_type: ControlMessageType,
+    ) -> impl Future<Output = Result<(), ProtocolError>> {
+        self.transmit(self.control_message(message_type))
+    }
+
+    /// Build one SOP Structured VDM made of its VDM Header alone (Table 6.33).
+    pub fn structured_vdm(&self, vdm: u32) -> Message {
         use message::data::vendor_defined::{VdmHeader, VdmHeaderStructured};
         let header = Header::new_data(
             self.default_header,
@@ -830,20 +836,19 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             DataMessageType::VendorDefined,
             1,
         );
-        self.transmit(Message::new_with_data(
+        Message::new_with_data(
             header,
             Data::VendorDefined((VdmHeader::Structured(VdmHeaderStructured(vdm)), heapless::Vec::new())),
-        ))
-        .await
+        )
     }
 
     /// Transmit an extended control message of the provided type.
     #[cfg(feature = "epr")]
-    pub async fn transmit_extended_control_message(
+    pub fn transmit_extended_control_message(
         &mut self,
         message_type: ExtendedControlMessageType,
-    ) -> Result<(), ProtocolError> {
-        // Per USB PD spec 6.2.1.1.2: for extended messages, num_objects must be non-zero.
+    ) -> impl Future<Output = Result<(), ProtocolError>> {
+        // Per USB PD spec 6.2.2: for chunked messages, num_objects must be non-zero.
         // ExtendedControl = 2-byte extended header + 2-byte data = 4 bytes = 1 data object.
         let mut message = Message::new(Header::new_extended(
             self.default_header,
@@ -856,10 +861,10 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             message::extended::extended_control::ExtendedControl::default().with_message_type(message_type),
         )));
 
-        self.transmit(message).await
+        self.transmit(message)
     }
 
-    /// Transmit a chunk request message per USB PD spec 6.12.2.1.2.4.
+    /// Transmit a chunk request message per USB PD spec 9.1.2.1.2.4.
     ///
     /// A chunk request is an extended message with:
     /// - The same message type as the chunked message being received
@@ -914,7 +919,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
     }
 
     /// Transmit a Revision Message (section 6.4.11) in response to Get_Revision.
-    pub async fn transmit_revision(&mut self, revision_data_object: u32) -> Result<(), ProtocolError> {
+    pub fn transmit_revision(&mut self, revision_data_object: u32) -> impl Future<Output = Result<(), ProtocolError>> {
         let header = Header::new_data(
             self.default_header,
             self.counters.tx_message,
@@ -922,15 +927,17 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             1,
         );
         self.transmit(Message::new_with_data(header, Data::Revision(revision_data_object)))
-            .await
     }
 
     /// Transmit Sink_Capabilities_Extended (section 6.5.16) in response to
     /// Get_Sink_Cap_Extended. Sinks here never set Unchunked Extended Messages
-    /// Supported, so section 6.5.1.1 (Table 6.49) requires Chunked. The 24-byte
+    /// Supported, so section 6.5.1.1 (Table 6.58) requires Chunked. The 24-byte
     /// SKEDB is a single Chunk 0 (no Chunking layer): 2 + 24 bytes padded with
-    /// 00h to 7 Data Objects (Table 6.48).
-    pub async fn transmit_sink_capabilities_extended(&mut self, block: [u8; 24]) -> Result<(), ProtocolError> {
+    /// 00h to 7 Data Objects (Table 6.57).
+    pub fn transmit_sink_capabilities_extended(
+        &mut self,
+        block: [u8; 24],
+    ) -> impl Future<Output = Result<(), ProtocolError>> {
         let header = Header::new_extended(
             self.default_header,
             self.counters.tx_message,
@@ -939,18 +946,18 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         );
         let mut message = Message::new(header);
         message.payload = Some(Payload::Extended(Extended::SinkCapabilitiesExtended(block)));
-        self.transmit(message).await
+        self.transmit(message)
     }
 
     /// Sink Alert: one ADO (sections 6.4.5, 9.2.8.3.1).
-    pub async fn transmit_sink_alert(&mut self, ado: u32) -> Result<(), ProtocolError> {
+    pub fn transmit_sink_alert(&mut self, ado: u32) -> impl Future<Output = Result<(), ProtocolError>> {
         let header = Header::new_data(self.default_header, self.counters.tx_message, DataMessageType::Alert, 1);
-        self.transmit(Message::new_with_data(header, Data::Alert(ado))).await
+        self.transmit(Message::new_with_data(header, Data::Alert(ado)))
     }
 
     /// SOP Status: Chunked Chunk 0, seven bytes padded to three Data Objects
-    /// (Tables 6.48, 6.51). No multi-Chunk assembly is needed.
-    pub async fn transmit_status(&mut self, block: [u8; 7]) -> Result<(), ProtocolError> {
+    /// (Tables 6.57, 6.60). No multi-Chunk assembly is needed.
+    pub fn transmit_status(&mut self, block: [u8; 7]) -> impl Future<Output = Result<(), ProtocolError>> {
         let header = Header::new_extended(
             self.default_header,
             self.counters.tx_message,
@@ -961,13 +968,13 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         message.payload = Some(Payload::Extended(Extended::Status(
             heapless::Vec::from_slice(&block).expect("7 bytes"),
         )));
-        self.transmit(message).await
+        self.transmit(message)
     }
 
-    /// Transmit Get_Manufacturer_Info (section 6.5.7) for the Port (Target 0,
-    /// Ref Reserved 0, Table 6.56): Chunked Chunk 0 of 2 bytes in one Data
-    /// Object (Table 6.48; Sinks never set Unchunked Extended Messages Supported).
-    pub async fn transmit_get_manufacturer_info(&mut self) -> Result<(), ProtocolError> {
+    /// Build Get_Manufacturer_Info (section 6.5.7) for the Port (Target 0,
+    /// Ref Reserved 0, Table 6.65): Chunked Chunk 0 of 2 bytes in one Data
+    /// Object (Table 6.57; Sinks never set Unchunked Extended Messages Supported).
+    pub fn get_manufacturer_info(&self) -> Message {
         let header = Header::new_extended(
             self.default_header,
             self.counters.tx_message,
@@ -976,12 +983,12 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         );
         let mut message = Message::new(header);
         message.payload = Some(Payload::Extended(Extended::GetManufacturerInfo([0, 0])));
-        self.transmit(message).await
+        message
     }
 
-    /// Transmit Get_Battery_Cap (section 6.5.4) for Battery `reference`
-    /// (Table 6.53): Chunked Chunk 0 of 1 byte in one Data Object (Table 6.48).
-    pub async fn transmit_get_battery_cap(&mut self, reference: u8) -> Result<(), ProtocolError> {
+    /// Build Get_Battery_Cap (section 6.5.4) for Battery `reference`
+    /// (Table 6.62): Chunked Chunk 0 of 1 byte in one Data Object (Table 6.57).
+    pub fn get_battery_cap(&self, reference: u8) -> Message {
         let header = Header::new_extended(
             self.default_header,
             self.counters.tx_message,
@@ -990,12 +997,12 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         );
         let mut message = Message::new(header);
         message.payload = Some(Payload::Extended(Extended::GetBatteryCap([reference])));
-        self.transmit(message).await
+        message
     }
 
-    /// Transmit Get_Battery_Status (section 6.5.5) for Battery `reference`
-    /// (Table 6.54): Chunked Chunk 0 of 1 byte in one Data Object (Table 6.48).
-    pub async fn transmit_get_battery_status(&mut self, reference: u8) -> Result<(), ProtocolError> {
+    /// Build Get_Battery_Status (section 6.5.5) for Battery `reference`
+    /// (Table 6.63): Chunked Chunk 0 of 1 byte in one Data Object (Table 6.57).
+    pub fn get_battery_status(&self, reference: u8) -> Message {
         let header = Header::new_extended(
             self.default_header,
             self.counters.tx_message,
@@ -1004,21 +1011,24 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         );
         let mut message = Message::new(header);
         message.payload = Some(Payload::Extended(Extended::GetBatteryStatus([reference])));
-        self.transmit(message).await
+        message
     }
 
     /// Transmit sink capabilities in response to Get_Sink_Cap.
     ///
-    /// Per USB PD Spec R3.2 Section 6.4.1.6, sinks respond to Get_Sink_Cap messages
+    /// Per USB PD Spec R3.3 Section 6.4.1.2, sinks respond to Get_Sink_Cap messages
     /// with a Sink_Capabilities message containing PDOs describing what power levels
     /// the sink can operate at.
+    // Keep PDO filtering and validation out of the large policy engine future.
+    #[inline(never)]
     pub async fn transmit_sink_capabilities(
         &mut self,
         capabilities: message::data::sink_capabilities::SinkCapabilities,
     ) -> Result<(), ProtocolError> {
+        let capabilities = capabilities.for_transmission();
         let num_objects = capabilities.num_objects();
-        // SPR headers cannot encode more than seven objects.
-        if num_objects > 7 {
+        // SPR headers require one to seven objects.
+        if !(1..=7).contains(&num_objects) {
             return Err(ProtocolError::UnexpectedMessage);
         }
         let header = Header::new_data(
@@ -1041,7 +1051,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
     ) -> Result<(), ProtocolError> {
         // Only sources can send capabilities
         debug_assert!(matches!(self.default_header.port_power_role(), PowerRole::Source));
-        // Per PD 3.2 Sec. 8.3.3.3.8: reject SPR capabilities containing EPR PDOs
+        // Per PD 3.3 Sec. 9.2.4.8: reject SPR capabilities containing EPR PDOs
         #[cfg(feature = "epr")]
         if source_capabilities.has_epr_pdo_in_spr_positions() {
             return Err(ProtocolError::TxError(TxError::HardReset));
@@ -1089,7 +1099,7 @@ impl<DRIVER: Driver, TIMER: Timer> SinkProtocolLayer<DRIVER, TIMER> {
     }
 
     /// Wait for the source to provide its capabilities.
-    pub async fn wait_for_source_capabilities(&mut self) -> Result<Message, ProtocolError> {
+    pub fn wait_for_source_capabilities(&mut self) -> impl Future<Output = Result<Message, ProtocolError>> {
         // Only sinks can await capabilities.
         debug_assert!(matches!(self.default_header.port_power_role(), PowerRole::Sink));
 
@@ -1101,11 +1111,13 @@ impl<DRIVER: Driver, TIMER: Timer> SinkProtocolLayer<DRIVER, TIMER> {
             ],
             TimerType::SinkWaitCap,
         )
-        .await
     }
 
     /// Request a certain power level from the source.
-    pub async fn request_power(&mut self, power_source_request: request::PowerSource) -> Result<(), ProtocolError> {
+    pub fn request_power(
+        &mut self,
+        power_source_request: request::PowerSource,
+    ) -> impl Future<Output = Result<(), ProtocolError>> {
         // Only sinks can request from a supply.
         debug_assert!(matches!(self.default_header.port_power_role(), PowerRole::Sink));
 
@@ -1114,7 +1126,6 @@ impl<DRIVER: Driver, TIMER: Timer> SinkProtocolLayer<DRIVER, TIMER> {
         let header = Header::new_data(self.default_header, self.counters.tx_message, message_type, num_objects);
 
         self.transmit(Message::new_with_data(header, Data::Request(power_source_request)))
-            .await
     }
 }
 
@@ -1356,7 +1367,7 @@ mod tests {
         }
     }
 
-    /// Build a `GoodCRC` frame acknowledging `message_id` (per PD 3.2 Sec. 6.3.1).
+    /// Build a `GoodCRC` frame acknowledging `message_id` (per PD 3.3 Sec. 6.3.1).
     fn good_crc_bytes(message_id: u8) -> [u8; 2] {
         // Header: Control `GoodCRC` (raw type 1), num_objects = 0, spec rev 3.x,
         // power role sink (0), data role UFP (0). Little-endian on the wire.

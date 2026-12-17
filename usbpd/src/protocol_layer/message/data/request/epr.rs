@@ -1,6 +1,6 @@
 //! EPR request message handling.
 //!
-//! EPR_Request and EPR AVS request construction, per PD 3.2 Sec. 6.4.9.
+//! EPR_Request and EPR AVS request construction, per PD 3.3 Sec. 6.4.8.
 
 use byteorder::{ByteOrder, LittleEndian};
 use proc_bitfield::bitfield;
@@ -14,7 +14,7 @@ use crate::units::ElectricPotential;
 
 /// EPR Request containing RDO + copy of requested PDO for source verification.
 ///
-/// Per PD 3.2 Sec. 6.4.9, EPR_Request always has 2 data objects:
+/// Per PD 3.3 Sec. 6.4.8, EPR_Request always has 2 data objects:
 /// - The Request Data Object (format depends on PDO type being requested)
 /// - Copy of the PDO being requested (for source verification)
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -47,7 +47,7 @@ bitfield! {
 
 /// Create a new EPR AVS request.
 ///
-/// Per PD 3.2 Sec. 6.4.9, this creates an EPR_Request with an AVS RDO
+/// Per PD 3.3 Sec. 6.4.8, this creates an EPR_Request with an AVS RDO
 /// and a copy of the requested PDO.
 pub fn new_epr_avs(
     current_request: CurrentRequest,
@@ -76,15 +76,13 @@ pub fn new_epr_avs(
         raw_current = 0x7f;
     }
 
-    // AVS voltage is in 25 mV units with LSB 2 bits = 0 (effective 100 mV steps)
-    // Per PD 3.2 Tab. 6.26: "Output voltage in 25 mV units,
-    // the least two significant bits Shall be set to zero"
+    // PD 3.3 Table 6.22: encode AVS voltage in 25 mV units with bits 10..9 zero (100 mV steps).
     let raw_voltage = (voltage.get::<_25millivolts>() as u16) & !0x3;
 
     let object_position = index + 1;
     assert!(object_position > 0b0000 && object_position <= 0b1110);
 
-    // Build AVS RDO (per PD 3.2 Tab. 6.26)
+    // Build AVS RDO (per PD 3.3 Table 6.22)
     let rdo = Avs(0)
         .with_raw_output_voltage(raw_voltage)
         .with_raw_operating_current(raw_current)

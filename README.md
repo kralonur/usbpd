@@ -2,4 +2,4 @@
 
 - [Library](./usbpd/)
 - [Examples](./examples/)
-- [USB PD specification](./USB_PD_R3_2%20V1.1%202024-10.pdf)
+- [USB Power Delivery Specification, Release 3.3, Version 1.0 (October 2026)](https://usb.org/document-library/usb-power-delivery)

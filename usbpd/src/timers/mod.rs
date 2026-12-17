@@ -1,5 +1,9 @@
 //! Timers that are used by the protocol layer and policy engine.
 
+/// Minimum delay from the EOP of Not_Supported, Reject or Wait before
+/// initiating the same message type and payload again (PD 3.3 §§7.4.5, 7.31.4.2).
+pub const AMS_REPEAT_MS: u64 = 100;
+
 /// The timer trait to implement by the user application.
 pub trait Timer {
     /// Expire after the specified number of milliseconds.
@@ -15,7 +19,7 @@ use core::future::Future;
 
 /// Types of timers that are used for timeouts.
 ///
-/// Timer names, parameters and values per PD 3.2 v1.2 Tables 7.9 and 7.10.
+/// Timer names, parameters and values per PD 3.3 v1.0 Tables 7.10 and 7.11.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum TimerType {
@@ -53,7 +57,7 @@ pub enum TimerType {
     /// PSTransitionTimer, EPR Mode (tPSTransition, 830–1020 ms).
     #[cfg(feature = "epr")]
     PSTransitionEpr,
-    /// SenderResponseTimer (tSenderResponse, 27–50 ms per PD 3.2 v1.2).
+    /// SenderResponseTimer (tSenderResponse, 27–50 ms per PD 3.3 v1.0).
     SenderResponse,
     /// SinkEPREnterTimer (tEnterEPR, 450–550 ms).
     #[cfg(feature = "epr")]
@@ -86,14 +90,14 @@ pub enum TimerType {
     VDMModeEntry,
     /// VDMModeExitTimer (tVDMWaitModeExit, 40–50 ms).
     VDMModeExit,
-    /// VDMResponseTimer (tVDMSenderResponse, 24–50 ms per PD 3.2 v1.2).
+    /// VDMResponseTimer (tVDMSenderResponse, 24–50 ms per PD 3.3 v1.0).
     VDMResponse,
 }
 
 impl TimerType {
     /// Create a new timer for a given type.
     ///
-    /// Per PD 3.2 Tab. 6.68, the timeout is a fixed value within the specified range.
+    /// Per PD 3.3 Table 7.10, the timeout is a fixed value within the specified range.
     pub fn get_timer<TIMER: Timer>(timer_type: TimerType) -> impl Future<Output = ()> {
         let milliseconds = match timer_type {
             TimerType::BISTContMode => 45,
@@ -120,7 +124,8 @@ impl TimerType {
             #[cfg(feature = "epr")]
             TimerType::SinkEPRKeepAlive => 375,
             TimerType::SinkPPSPeriodic => 5000, // Max. 10 s
-            TimerType::SinkRequest => 100,
+            // The automatic Wait retry must satisfy both tSinkRequest and tAMSRepeat.
+            TimerType::SinkRequest => 100.max(AMS_REPEAT_MS),
             TimerType::SinkWaitCap => 465,
             TimerType::SourceCapability => 150,
             #[cfg(feature = "epr")]

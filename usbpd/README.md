@@ -1,6 +1,6 @@
 # Library for USB PD
 
-Modeled after the Universal Serial Bus Power Delivery Specification: USB PD R3.2 v1.1 (2024/10).
+Modeled after the [USB Power Delivery Specification, Release 3.3, Version 1.0 (October 2026)](https://usb.org/document-library/usb-power-delivery).
 
 The library implements:
 

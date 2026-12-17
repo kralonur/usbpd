@@ -26,7 +26,7 @@ use crate::source::device_policy_manager::{
 use crate::timers::Timer;
 
 /// Maximum size of a non-extended USB PD message in bytes.
-/// Per PD 3.2, this is 2 bytes header + 7 data objects * 4 bytes = 30 bytes.
+/// Per PD 3.3, this is 2 bytes header + 7 data objects * 4 bytes = 30 bytes.
 pub const MAX_DATA_MESSAGE_SIZE: usize = 30;
 
 /// Maximum object position an SPR PDO should be in.
