@@ -106,14 +106,14 @@ impl Message {
         match self.payload.as_ref() {
             Some(Payload::Data(data)) => header_len + data.to_bytes(&mut buffer[header_len..]),
             Some(Payload::Extended(extended)) => {
-                // Per PD 3.2 Sec. 6.2.1.2.1: use chunked mode for compatibility with more PHYs.
+                // Per PD 3.3 Sec. 6.5.1.1: use chunked mode for compatibility with more PHYs.
                 // Most power supplies don't support unchunked extended messages.
                 let extended_header = ExtendedHeader::new(extended.data_size())
                     .with_chunked(true)
                     .with_chunk_number(0);
                 let ext_header_len = extended_header.to_bytes(&mut buffer[header_len..]);
                 let written = ext_header_len + extended.to_bytes(&mut buffer[header_len + ext_header_len..]);
-                // Section 6.5.1.1 / Table 6.48: a Chunk is padded with 00h to the
+                // Section 6.5.1.1 / Table 6.57: a Chunk is padded with 00h to the
                 // Data Objects the header counts. A zero object count is unchanged.
                 let padded = written.max(self.header.num_objects() * 4);
                 buffer[header_len + written..header_len + padded].fill(0);
@@ -149,7 +149,7 @@ impl Message {
                     .map(extended::Extended::EprSinkCapabilities)
                     .unwrap_or(extended::Extended::Unknown)
             }
-            // Table 6.58: the PPSSDB is exactly 4 bytes.
+            // Table 6.67: the PPSSDB is exactly 4 bytes.
             header::ExtendedMessageType::PpsStatus => match <[u8; 4]>::try_from(payload) {
                 Ok(block) => extended::Extended::PpsStatus(block),
                 Err(_) => extended::Extended::Unknown,

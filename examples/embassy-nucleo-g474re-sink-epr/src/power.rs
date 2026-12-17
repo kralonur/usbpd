@@ -396,7 +396,7 @@ impl DevicePolicyManager for Device {
                         };
 
                         // AVS voltage is in 25 mV units with LSB 2 bits = 0 (effective 100 mV steps)
-                        // Per USB PD 3.2 Table 6.26
+                        // Per USB PD 3.3 Table 6.22
                         let voltage_raw = ((TARGET_AVS_VOLTAGE_V * 1000 / 25) & !0x3) as u16;
 
                         info!(

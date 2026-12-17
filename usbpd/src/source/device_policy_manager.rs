@@ -122,6 +122,10 @@ pub trait DevicePolicyManager {
 
     /// The policy engine gets and evaluates device policy events when ready.
     ///
+    /// For DPM-initiated retries, wait at least [`crate::timers::AMS_REPEAT_MS`]
+    /// after Not_Supported, Reject or Wait before repeating the same message
+    /// type and payload.
+    ///
     /// By default, this is a future that never resolves.
     ///
     /// <div class="warning">
@@ -160,16 +164,13 @@ pub trait DrpDevicePolicyManager {
         async { false }
     }
 
-    /// DRP Detect whether a fast role swap is signaled on the cc lines
+    /// Check whether the Initial Source signaled a Fast Role Swap on CC.
     ///
-    /// Fast Role Swap Request (PD 3.2 Tab. 1.4):
-    ///
-    /// An indication from an Initial Source to the Initial Sink that a
-    /// Fast Role Swap is needed. The Fast Role Swap Request is indicated by
-    /// driving the CC line to ground for a short period.
+    /// The Initial Source pulls CC below vFRSwapCableTx for at least
+    /// tFRSwapTx (PD 3.3 Sec. 10.4).
     ///
     /// Note: CC detection is out of the crate's scope. This hook is how an
-    /// external Type-C layer reports a detected FRS signal (Sec. 8.3.3.19.5.2).
+    /// external Type-C layer reports a detected FRS signal (Sec. 9.2.20.5.2).
     fn fr_swap_signaled(&mut self) -> impl Future<Output = bool> {
         async { false }
     }

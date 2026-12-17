@@ -49,7 +49,7 @@ pub(super) enum FastPowerRoleSwap {
     SourceOn,
 }
 
-/// PD 3.2 Sec. 8.3.3.20 Vconn Swap. State during a Vconn Swap execution
+/// PD 3.3 Sec. 9.2.21 Vconn Swap. State during a Vconn Swap execution
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub(super) enum VcsState {
@@ -74,21 +74,21 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
 
     pub(super) async fn execute_data_role_swap_state(&mut self, state: DataRoleSwap) -> Result<State, Error> {
         match state {
-            // PD 3.2 Sec. 8.3.3.19.2.1 (PE_DRS_DFP_UFP_Evaluate_Swap, PE_DRS_UFP_DFP_Evaluate_Swap):
+            // PD 3.3 Sec. 9.2.20.1.2 and 9.2.20.2.2 (PE_DRS_DFP_UFP_Evaluate_Swap, PE_DRS_UFP_DFP_Evaluate_Swap):
             DataRoleSwap::Evaluate => Ok(State::DrpSwap(SwapState::Data(
                 match self.device_policy_manager.evaluate_swap_request(SwapType::Data).await {
                     true => DataRoleSwap::Accept,
                     false => DataRoleSwap::Reject,
                 },
             ))),
-            // PD 3.2 Sec. 8.3.3.19.1.3 (PE_DRS_DFP_UFP_Accept_Swap, PE_DRS_UFP_DFP_Accept_Swap):
+            // PD 3.3 Sec. 9.2.20.1.3 and 9.2.20.2.3 (PE_DRS_DFP_UFP_Accept_Swap, PE_DRS_UFP_DFP_Accept_Swap):
             DataRoleSwap::Accept => {
                 self.protocol_layer
                     .transmit_control_message(ControlMessageType::Accept)
                     .await?;
                 Ok(State::DrpSwap(SwapState::Data(DataRoleSwap::Change)))
             }
-            // PD 3.2 Sec. 8.3.3.19.1.4 (PE_DRS_DFP_UFP_Change_to_UFP_Swap, PE_DRS_UFP_DFP_Change_to_DFP_Swap):
+            // PD 3.3 Sec. 9.2.20.1.4 and 9.2.20.2.4 (PE_DRS_DFP_UFP_Change_to_UFP, PE_DRS_UFP_DFP_Change_to_DFP):
             DataRoleSwap::Change => {
                 let new_role = match self.protocol_layer.header().port_data_role() {
                     DataRole::Ufp => DataRole::Dfp,
@@ -98,7 +98,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
                 self.protocol_layer.set_header_data_role(new_role);
                 Ok(self.resume_contract())
             }
-            // PD 3.2 Sec. 8.3.3.19.1.5 (PE_DRS_DFP_UFP_Send_Swap, PE_DRS_UFP_DFP_Send_Swap):
+            // PD 3.3 Sec. 9.2.20.1.5 and 9.2.20.2.5 (PE_DRS_DFP_UFP_Send_Swap, PE_DRS_UFP_DFP_Send_Swap):
             DataRoleSwap::Send => {
                 self.protocol_layer
                     .transmit_control_message(ControlMessageType::DrSwap)
@@ -123,15 +123,15 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
 
                     MessageType::Control(ControlMessageType::Reject) => Ok(self.resume_contract()),
 
-                    // Per PD 3.2 Sec. 6.6.4.3: after a DR_Swap Wait, only a new DR_Swap is
-                    // gated (tDRSwapWait); a power Request must not be armed, so no
+                    // A DR_Swap Wait gates another DR_Swap (PD 3.3 sections 7.12.2 and 7.4.5),
+                    // not a power Request, so do not start the
                     // SinkRequestTimer. Re-initiating the DR_Swap is left to the DPM.
                     MessageType::Control(ControlMessageType::Wait) => Ok(self.resume_contract()),
 
                     _ => Err(Error::Protocol(ProtocolError::UnexpectedMessage)),
                 }
             }
-            // PD 3.2 Sec. 8.3.3.19.1.6 (PE_DRS_DFP_UFP_Reject_Swap, PE_DRS_UFP_DFP_Reject_Swap):
+            // PD 3.3 Sec. 9.2.20.1.6 and 9.2.20.2.6 (PE_DRS_DFP_UFP_Reject_Swap, PE_DRS_UFP_DFP_Reject_Swap):
             DataRoleSwap::Reject => {
                 // FIXME: Wait Message logic
                 self.protocol_layer
@@ -152,7 +152,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
         self.protocol_layer
             .receive_message_type(&[MessageType::Control(ControlMessageType::PsRdy)], timer_type)
             .await?;
-        // PD 3.2 §6.2.1.1.4: GoodCRC for the initial Source's PS_RDY still
+        // PD 3.3 §7.10: GoodCRC for the initial Source's PS_RDY still
         // says Sink. All subsequent PE messages, including our PS_RDY, say Source.
         self.protocol_layer.set_header_power_role(PowerRole::Source);
         Ok(())
@@ -160,7 +160,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
 
     pub(super) async fn execute_power_role_swap_state(&mut self, state: PowerRoleSwap) -> Result<State, Error> {
         match state {
-            // PD 3.2 Sec. 8.3.3.19.4.2 (PE_PRS_SNK_SRC_Evaluate_Swap):
+            // PD 3.3 Sec. 9.2.20.4.2 (PE_PRS_SNK_SRC_Evaluate_Swap):
             PowerRoleSwap::Evaluate => {
                 if self.device_policy_manager.evaluate_swap_request(SwapType::Power).await {
                     Ok(State::DrpSwap(SwapState::Power(PowerRoleSwap::Accept)))
@@ -168,7 +168,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
                     Ok(State::DrpSwap(SwapState::Power(PowerRoleSwap::Reject)))
                 }
             }
-            // PD 3.2 Sec. 8.3.3.19.4.3 (PE_PRS_SNK_SRC_Accept_Swap):
+            // PD 3.3 Sec. 9.2.20.4.3 (PE_PRS_SNK_SRC_Accept_Swap):
             PowerRoleSwap::Accept => {
                 DPM::set_fr_swap_detect(false).await;
                 self.protocol_layer
@@ -176,17 +176,17 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
                     .await?;
                 Ok(State::DrpSwap(SwapState::Power(PowerRoleSwap::TransitionToOff)))
             }
-            // PD 3.2 Sec. 8.3.3.19.4.4 (PE_PRS_SNK_SRC_Transition_to_off):
+            // PD 3.3 Sec. 9.2.20.4.4 (PE_PRS_SNK_SRC_Transition_to_off):
             PowerRoleSwap::TransitionToOff => {
                 self.wait_for_source_off().await?;
                 Ok(State::DrpSwap(SwapState::Power(PowerRoleSwap::AssertRp)))
             }
-            // PD 3.2 Sec. 8.3.3.19.4.5 (PE_PRS_SNK_SRC_Assert_Rp):
+            // PD 3.3 Sec. 9.2.20.4.5 (PE_PRS_SNK_SRC_Assert_Rp):
             PowerRoleSwap::AssertRp => {
                 self.device_policy_manager.cc_source().await;
                 Ok(State::DrpSwap(SwapState::Power(PowerRoleSwap::SourceOn)))
             }
-            // PD 3.2 Sec. 8.3.3.19.4.6 (PE_PRS_SNK_SRC_Source_on):
+            // PD 3.3 Sec. 9.2.20.4.6 (PE_PRS_SNK_SRC_Source_on):
             PowerRoleSwap::SourceOn => {
                 self.device_policy_manager.source_on().await;
                 self.protocol_layer
@@ -194,7 +194,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
                     .await?;
                 Ok(State::PrSwapToSourceStartup)
             }
-            // PD 3.2 Sec. 8.3.3.19.4.7 (PE_PRS_SNK_SRC_Send_Swap):
+            // PD 3.3 Sec. 9.2.20.4.7 (PE_PRS_SNK_SRC_Send_Swap):
             PowerRoleSwap::Send => {
                 self.protocol_layer
                     .transmit_control_message(ControlMessageType::PrSwap)
@@ -223,7 +223,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
                     _ => Err(Error::Protocol(ProtocolError::UnexpectedMessage)),
                 }
             }
-            // PD 3.2 Sec. 8.3.3.19.4.8 (PE_PRS_SNK_SRC_Reject_Swap):
+            // PD 3.3 Sec. 9.2.20.4.8 (PE_PRS_SNK_SRC_Reject_Swap):
             PowerRoleSwap::Reject => {
                 // FIXME: Wait Message logic
                 /*
@@ -248,9 +248,9 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
         state: FastPowerRoleSwap,
     ) -> Result<State, Error> {
         match state {
-            // PD 3.2 Sec. 8.3.3.19.6.1 (PE_FRS_SNK_SRC_Start_AMS):
+            // PD 3.3 Sec. 9.2.20.6.1 (PE_FRS_SNK_SRC_Start_AMS):
             FastPowerRoleSwap::Start => Ok(State::DrpSwap(SwapState::FastPower(FastPowerRoleSwap::Send))),
-            // PD 3.2 Sec. 8.3.3.19.6.2 (PE_FRS_SNK_SRC_Send_Swap):
+            // PD 3.3 Sec. 9.2.20.6.2 (PE_FRS_SNK_SRC_Send_Swap):
             FastPowerRoleSwap::Send => {
                 self.protocol_layer
                     .transmit_control_message(ControlMessageType::FrSwap)
@@ -265,22 +265,22 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
 
                 Ok(State::DrpSwap(SwapState::FastPower(FastPowerRoleSwap::TransitionToOff)))
             }
-            // PD 3.2 Sec. 8.3.3.19.6.3 (PE_FRS_SNK_SRC_Transition_to_off):
+            // PD 3.3 Sec. 9.2.20.6.3 (PE_FRS_SNK_SRC_Transition_to_off):
             FastPowerRoleSwap::TransitionToOff => {
                 self.wait_for_source_off().await?;
                 Ok(State::DrpSwap(SwapState::FastPower(FastPowerRoleSwap::VbusApplied)))
             }
-            // PD 3.2 Sec. 8.3.3.19.6.4 (PE_FRS_SNK_SRC_Vbus_Applied):
+            // PD 3.3 Sec. 9.2.20.6.4 (PE_FRS_SNK_SRC_Vbus_Applied):
             FastPowerRoleSwap::VbusApplied => {
                 self.device_policy_manager.source_on().await;
                 Ok(State::DrpSwap(SwapState::FastPower(FastPowerRoleSwap::AssertRp)))
             }
-            // PD 3.2 Sec. 8.3.3.19.6.5 (PE_FRS_SNK_SRC_Assert_Rp):
+            // PD 3.3 Sec. 9.2.20.6.5 (PE_FRS_SNK_SRC_Assert_Rp):
             FastPowerRoleSwap::AssertRp => {
                 self.device_policy_manager.cc_source().await;
                 Ok(State::DrpSwap(SwapState::FastPower(FastPowerRoleSwap::SourceOn)))
             }
-            // PD 3.2 Sec. 8.3.3.19.6.6 (PE_FRS_SNK_SRC_Source_on):
+            // PD 3.3 Sec. 9.2.20.6.6 (PE_FRS_SNK_SRC_Source_on):
             FastPowerRoleSwap::SourceOn => {
                 // FIXME: Determine if using .source_on() for `VbusApplied` is correct.
                 // self.device_policy_manager.source_on().await;
@@ -292,10 +292,10 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
         }
     }
 
-    // PD 3.2 Sec. 8.3.3.20 Sink Vconn Swap
+    // PD 3.3 Sec. 9.2.21 Sink Vconn Swap
     pub(super) async fn execute_vconn_swap_state(&mut self, state: VcsState) -> Result<State, Error> {
         let new_state = match state {
-            // PD 3.2 Sec. 8.3.3.20.1 (PE_VCS_Send_Swap):
+            // PD 3.3 Sec. 9.2.21.1 (PE_VCS_Send_Swap):
             VcsState::SendSwap => {
                 self.protocol_layer
                     .transmit_control_message(ControlMessageType::VconnSwap)
@@ -333,7 +333,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
                     _ => Err(Error::Protocol(ProtocolError::UnexpectedMessage))?,
                 }
             }
-            // PD 3.2 Sec. 8.3.3.20.3 (PE_VCS_Accept_Swap):
+            // PD 3.3 Sec. 9.2.21.3 (PE_VCS_Accept_Swap):
             VcsState::AcceptSwap => {
                 self.protocol_layer
                     .transmit_control_message(ControlMessageType::Accept)
@@ -345,7 +345,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
                     State::VconnSwap(VcsState::TurnOnVconn)
                 }
             }
-            // PD 3.2 Sec. 8.3.3.20.5 (PE_VCS_Wait_for_Vconn):
+            // PD 3.3 Sec. 9.2.21.5 (PE_VCS_Wait_for_Vconn):
             VcsState::WaitForVconn => {
                 self.protocol_layer
                     .receive_message_type(&[MessageType::Control(ControlMessageType::PsRdy)], TimerType::VCONNOn)
@@ -353,7 +353,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
 
                 State::VconnSwap(VcsState::TurnOffVconn)
             }
-            // PD 3.2 Sec. 8.3.3.20.6 (PE_VCS_Turn_Off_Vconn):
+            // PD 3.3 Sec. 9.2.21.6 (PE_VCS_Turn_Off_Vconn):
             VcsState::TurnOffVconn => {
                 self.device_policy_manager
                     .drive_vconn(false)
@@ -363,7 +363,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
 
                 self.resume_contract()
             }
-            // PD 3.2 Sec. 8.3.3.20.7 (PE_VCS_Turn_On_Vconn):
+            // PD 3.3 Sec. 9.2.21.7 (PE_VCS_Turn_On_Vconn):
             VcsState::TurnOnVconn => {
                 self.device_policy_manager
                     .drive_vconn(true)
@@ -372,14 +372,14 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
                 self.vconn_source = true;
                 State::VconnSwap(VcsState::SendPsRdy)
             }
-            // PD 3.2 Sec. 8.3.3.20.8 (PE_VCS_Send_PS_Rdy):
+            // PD 3.3 Sec. 9.2.21.8 (PE_VCS_Send_PS_Rdy):
             VcsState::SendPsRdy => {
                 self.protocol_layer
                     .transmit_control_message(ControlMessageType::PsRdy)
                     .await?;
                 self.resume_contract()
             }
-            // PD 3.2 Sec. 8.3.3.20.9 (PE_VCS_Force_Vconn):
+            // PD 3.3 Sec. 9.2.21.9 (PE_VCS_Force_Vconn):
             VcsState::ForceVconn => {
                 self.device_policy_manager
                     .drive_vconn(true)

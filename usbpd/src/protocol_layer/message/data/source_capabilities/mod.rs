@@ -46,8 +46,8 @@ pub enum PowerDataObject {
 impl PowerDataObject {
     /// Check if this PDO is zero-padding (used in EPR capabilities messages).
     ///
-    /// Per PD 3.2 Sec. 6.5.15.1, if the SPR Capabilities Message
-    /// contains fewer than 7 PDOs, the unused Data Objects are zero-filled.
+    /// PD 3.3 Sec. 6.5.18 requires zero padding before EPR objects;
+    /// padding is optional if no EPR objects follow.
     pub fn is_zero_padding(&self) -> bool {
         self.to_raw() == 0
     }
@@ -226,7 +226,7 @@ pub enum Augmented {
 }
 
 bitfield! {
-    /// Augmented power data object, per PD 3.2 Sec. 6.4.1.2.4.
+    /// Augmented power data object, per PD 3.3 Sec. 6.4.1.3.2.
     #[derive(Clone, Copy, PartialEq, Eq)]
     #[cfg_attr(feature = "defmt", derive(defmt::Format))]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -241,7 +241,7 @@ bitfield! {
 }
 
 bitfield! {
-    /// SPR programmable power supply (PPS), per PD 3.2 Sec. 6.4.1.3.
+    /// SPR programmable power supply (PPS), per PD 3.3 Sec. 6.4.1.3.8.
     #[derive(Clone, Copy, PartialEq, Eq)]
     #[cfg_attr(feature = "defmt", derive(defmt::Format))]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -291,7 +291,7 @@ pub mod epr;
 pub use epr::EprAdjustableVoltageSupply;
 
 bitfield! {
-    /// SPR AVS APDO, see PD Spec R3.2 Table 6.15
+    /// SPR AVS APDO, see PD Spec R3.3 Table 6.15
     #[derive(Clone, Copy, PartialEq, Eq)]
     #[cfg_attr(feature = "defmt", derive(defmt::Format))]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -310,11 +310,11 @@ bitfield! {
 }
 
 impl SprAdjustableVoltageSupply {
-    /// SPR AVS minimum voltage, in volts (PD Spec R3.2 Table 4.3).
+    /// SPR AVS minimum voltage, in volts (PD Spec R3.3 Table 4.3).
     const MIN_VOLTAGE_V: u32 = 9;
-    /// SPR AVS maximum voltage of the 15 V range, in volts (PD Spec R3.2 Table 4.3).
+    /// SPR AVS maximum voltage of the 15 V range, in volts (PD Spec R3.3 Table 4.3).
     const MAX_VOLTAGE_15V_RANGE_V: u32 = 15;
-    /// SPR AVS maximum voltage of the 20 V range, in volts (PD Spec R3.2 Table 4.3).
+    /// SPR AVS maximum voltage of the 20 V range, in volts (PD Spec R3.3 Table 4.3).
     const MAX_VOLTAGE_20V_RANGE_V: u32 = 20;
 
     /// The minimum voltage the AVS can be requested to supply
@@ -323,7 +323,7 @@ impl SprAdjustableVoltageSupply {
     }
 
     /// The maximum voltage the AVS can be requested to supply: 20 V when it
-    /// advertises a 15-20 V current, otherwise 15 V (PD Spec R3.2 Table 6.15)
+    /// advertises a 15-20 V current, otherwise 15 V (PD Spec R3.3 Table 6.15)
     pub fn max_voltage(&self) -> ElectricPotential {
         if self.raw_max_current_20v() == 0 {
             ElectricPotential::new::<volt>(Self::MAX_VOLTAGE_15V_RANGE_V)
@@ -343,7 +343,7 @@ impl SprAdjustableVoltageSupply {
     }
 
     /// The maximum current at `voltage`: the 15 V current up to 15 V, the
-    /// 20 V current above it (PD Spec R3.2 Table 6.15)
+    /// 20 V current above it (PD Spec R3.3 Table 6.15)
     pub fn max_current_at(&self, voltage: ElectricPotential) -> ElectricCurrent {
         if voltage <= ElectricPotential::new::<volt>(Self::MAX_VOLTAGE_15V_RANGE_V) {
             self.max_current_15v()
@@ -430,9 +430,9 @@ impl SourceCapabilities {
 
     /// Get SPR PDOs (positions 1-7), excluding zero-padding entries.
     ///
-    /// Per PD 3.2 Sec. 6.5.15.1:
+    /// Per PD 3.3 Sec. 6.5.18:
     /// - Positions 1-7 contain SPR (A)PDOs
-    /// - If fewer than 7 SPR PDOs exist, unused positions are zero-filled
+    /// - Unused SPR positions must be zero-filled if EPR objects follow
     ///
     /// Returns iterator of (position, PDO) tuples where position is 1-indexed.
     pub fn spr_pdos(&self) -> impl Iterator<Item = (u8, &PowerDataObject)> {
@@ -525,7 +525,7 @@ mod tests {
     // range differ, so a misread object would be requested wrongly.
     #[test]
     fn parses_spr_avs_apdo() {
-        // SPR AVS, 3.00 A from 9-15 V, 2.25 A from 15-20 V (PD Spec R3.2 Table 6.15).
+        // SPR AVS, 3.00 A from 9-15 V, 2.25 A from 15-20 V (PD Spec R3.3 Table 6.15).
         let PowerDataObject::Augmented(Augmented::SprAvs(avs)) = parse_raw_pdo(0xe004_b0e1) else {
             panic!("expected an SPR AVS APDO");
         };

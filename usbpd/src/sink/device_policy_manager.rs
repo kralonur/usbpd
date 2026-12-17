@@ -21,7 +21,7 @@ pub enum Event {
     /// Request EPR source capabilities (when already in EPR mode).
     ///
     /// Sends EprGetSourceCap extended control message.
-    /// Per PD 3.2 Sec. 8.3.3.8.1.
+    /// Per PD 3.3 Sec. 7.30.8.
     #[cfg(feature = "epr")]
     RequestEprSourceCapabilities,
     /// Enter EPR mode with the specified operational PDP.
@@ -29,17 +29,17 @@ pub enum Event {
     /// Initiates EPR mode entry sequence (EPR_Mode Enter -> EnterAcknowledged -> EnterSucceeded).
     /// After successful entry, source automatically sends EPR_Source_Capabilities.
     ///
-    /// Per PD 3.2 Sec. 6.4.10, the Data field in EPR_Mode(Enter) shall be set to the
+    /// Per PD 3.3 Sec. 6.4.9, the Data field in EPR_Mode(Enter) shall be set to the
     /// EPR Sink Operational PDP. For example, a 28 V × 5 A = 140 W device should pass 140 W.
     ///
-    /// Per PD 3.2 Tab. 8.39, "Steps for Entering EPR Mode (Success)"
+    /// See PD 3.3 Sec. 7.30.1.1 (Sink EPR Mode entry).
     #[cfg(feature = "epr")]
     EnterEprMode(Power),
     /// Exit EPR mode (sink-initiated).
     ///
     /// Sends EPR_Mode (Exit) message to source, then waits for Source_Capabilities.
     /// After receiving caps, negotiation proceeds as normal SPR negotiation.
-    /// Per PD 3.2 Tab. 8.46, "Steps for Exiting EPR Mode (Sink Initiated)"
+    /// See PD 3.3 Sec. 7.30.7.1 (commanded exit).
     #[cfg(feature = "epr")]
     ExitEprMode,
     /// Explicit bounded cable discovery, through the exclusive driver handoff.
@@ -71,7 +71,7 @@ pub enum Event {
 
 #[cfg(feature = "epr")]
 impl Event {
-    /// Enter with the SKEDB operational PDP in whole watts (section 6.4.10).
+    /// Enter with the SKEDB operational PDP in whole watts (section 6.4.9).
     pub fn enter_epr_mode(operational_pdp_w: u8) -> Self {
         Self::EnterEprMode(Power {
             dimension: core::marker::PhantomData,
@@ -95,17 +95,17 @@ pub enum PartnerQuery {
     SourceCapabilitiesExtended,
     /// Get_Revision -> Revision (PE_Get_Revision, section 9.2.16.1.1).
     Revision,
-    /// Get_Manufacturer_Info for the Port (Target 0, Table 6.56) ->
+    /// Get_Manufacturer_Info for the Port (Target 0, Table 6.65) ->
     /// Manufacturer_Info (PE_Get_Manufacturer_Info, section 9.2.14.1.1).
     ManufacturerInfo,
     /// Get_Source_Info -> Source_Info (PE_SNK_Get_Source_Info, section 9.2.10.1.1).
     SourceInfo,
     /// Get_Status -> Status (PE_Get_Status, section 9.2.11.1.1).
     Status,
-    /// Get_Battery_Cap for Battery `reference` (Table 6.53) ->
+    /// Get_Battery_Cap for Battery `reference` (Table 6.62) ->
     /// Battery_Capabilities (PE_Get_Battery_Cap, section 9.2.12.1.1).
     BatteryCapabilities(u8),
-    /// Get_Battery_Status for Battery `reference` (Table 6.54) ->
+    /// Get_Battery_Status for Battery `reference` (Table 6.63) ->
     /// Battery_Status (PE_Get_Battery_Status, section 9.2.13.1.1).
     BatteryStatus(u8),
 }
@@ -113,9 +113,9 @@ pub enum PartnerQuery {
 /// Outcome of a [`PartnerQuery`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueryOutcome {
-    /// The answer's Data Block as received: the SCEDB (Table 6.50), the
-    /// Manufacturer_Info block (Table 6.57), the SDB (Table 6.51), the BCDB
-    /// (Table 6.55), or the RMDO (Table 6.31) / SIDO1 and SIDO2 (Tables 6.29,
+    /// The answer's Data Block as received: the SCEDB (Table 6.59), the
+    /// Manufacturer_Info block (Table 6.66), the SDB (Table 6.60), the BCDB
+    /// (Table 6.64), or the RMDO (Table 6.31) / SIDO1 and SIDO2 (Tables 6.29,
     /// 6.30) / BSDO (Table 6.24) in little-endian byte order. Port queries retain
     /// up to seven PDOs or identity objects, including the structured VDM header.
     Answer(heapless::Vec<u8, 28>),
@@ -136,7 +136,7 @@ pub enum QueryOutcome {
 /// Outcome of a Get_PPS_Status request (sections 7.16, 9.2.11.3.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PpsStatusOutcome {
-    /// PPS_Status received: the raw PPS Status Data Block (Table 6.58).
+    /// PPS_Status received: the raw PPS Status Data Block (Table 6.67).
     Status([u8; 4]),
     /// The Source answered Not_Supported.
     NotSupported,
@@ -156,7 +156,7 @@ pub enum Info {
     /// Request is not supported by the Source
     NotSupportedReceived,
     /// A requested `Get_Source_Cap` response timed out without capabilities
-    /// (per PD 3.2 Sec. 8.3.3.3.12, the DPM Shall be informed of the outcome).
+    /// (per PD 3.3 Sec. 9.2.4.12, the DPM Shall be informed of the outcome).
     GetSourceCapTimeout,
     /// No special information (because `SourceCapabilities` is always sent)
     None,
@@ -191,19 +191,19 @@ pub trait DevicePolicyManager {
         0x3212_0000
     }
 
-    /// Sink Capabilities Extended Data Block (Table 6.61) returned for PD3
+    /// Sink Capabilities Extended Data Block (Table 6.70) returned for PD3
     /// Get_Sink_Cap_Extended. The default `None` answers Not_Supported.
     fn sink_capabilities_extended(&self) -> Option<[u8; 24]> {
         None
     }
 
-    /// Current SOP Status Data Block (Table 6.51); None declines Get_Status.
+    /// Current SOP Status Data Block (Table 6.60); None declines Get_Status.
     fn status(&self) -> Option<[u8; 7]> {
         None
     }
 
     /// Successful Status transmission: clear acknowledged OCP/OTP/OVP event
-    /// flags, preserving later events and the real-time CV/CL flag (Table 6.51).
+    /// flags, preserving later events and the real-time CV/CL flag (Table 6.60).
     fn status_sent(&mut self, _block: [u8; 7]) -> impl Future<Output = ()> {
         async {}
     }
@@ -293,7 +293,7 @@ pub trait DevicePolicyManager {
 
     /// Notify the device that a hard reset has occurred.
     ///
-    /// Per PD 3.2 Sec. 8.3.3.3.9, on entry to PE_SNK_Transition_to_default:
+    /// Per PD 3.3 Sec. 9.2.4.9, on entry to PE_SNK_Transition_to_default:
     /// - The sink shall transition to default power level (vSafe5V)
     /// - Local hardware should be reset
     /// - Port data role should be set to UFP
@@ -313,7 +313,7 @@ pub trait DevicePolicyManager {
 
     /// Get the sink's power capabilities.
     ///
-    /// Per PD 3.2 Sec. 6.4.1.6, sinks respond to Get_Sink_Cap messages
+    /// Per PD 3.3 Sec. 6.4.1.2, sinks respond to Get_Sink_Cap messages
     /// with a Sink_Capabilities message containing PDOs describing what power levels
     /// the sink can operate at.
     ///
@@ -337,6 +337,10 @@ pub trait DevicePolicyManager {
     }
 
     /// The policy engine gets and evaluates device policy events when ready.
+    ///
+    /// For DPM-initiated retries, wait at least [`crate::timers::AMS_REPEAT_MS`]
+    /// after Not_Supported, Reject or Wait before repeating the same message
+    /// type and payload. The engine times its own automatic Wait retry.
     ///
     /// By default, this is a future that never resolves.
     ///
@@ -373,7 +377,7 @@ pub trait DrpDevicePolicyManager {
     ///
     /// Note: CC detection is out of the crate's scope. This hook is how an
     /// external Type-C layer arms/disarms its detector. The PE calls it when
-    /// entering a PR_Swap Accept state (Sec. 8.3.3.19.4.3).
+    /// entering a PR_Swap Accept state (Sec. 9.2.20.4.3).
     fn set_fr_swap_detect(_enable: bool) -> impl Future<Output = ()> {
         async {}
     }

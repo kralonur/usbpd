@@ -5,10 +5,10 @@
 #![warn(missing_docs)]
 use core::future::Future;
 
-/// SenderResponseTimer duration in milliseconds (USB PD R3.2 V1.2,
-/// section 7.31.2 and Table 7.9: 27-50 ms).
+/// SenderResponseTimer duration in milliseconds (USB PD R3.3 V1.0,
+/// section 7.31.2 and Table 7.10: 27-50 ms).
 pub const SENDER_RESPONSE_MS: u64 = 30;
-/// Selected tVDMSenderResponse in milliseconds (USB PD R3.2 V1.2 Table 7.9:
+/// Selected tVDMSenderResponse in milliseconds (USB PD R3.3 V1.0 Table 7.10:
 /// 24–50 ms): the maximum, for partners that answer VDMs from software.
 pub const VDM_RESPONSE_MS: u64 = 50;
 
@@ -39,12 +39,12 @@ pub enum DriverTxError {
 
     /// The first Message of a Sink-initiated AMS was not sent: Rp was not
     /// SinkTxOK, or a SOP Message arrived first and the pending Message was
-    /// Discarded (USB PD R3.2 V1.2 sections 7.2, 7.3). Nothing went on the wire.
+    /// Discarded (USB PD R3.3 V1.0 sections 7.2, 7.3). Nothing went on the wire.
     #[error("transmission deferred")]
     Deferred,
 
     /// The Message went on the wire but no GoodCRC arrived after nRetryCount
-    /// retries (section 6.6.9.1). A Protocol Error leading to Soft Reset
+    /// retries (section 7.32.2). A Protocol Error leading to Soft Reset
     /// (section 7.1.1), unlike `Discarded`, which may be a local fault.
     #[error("transmission not acknowledged")]
     NotAcknowledged,
@@ -79,7 +79,7 @@ pub struct CableReport {
     /// Number of valid objects.
     pub count: u8,
     /// Interpreted cable revision code (1=PD2, 2=PD3), not the partner revision.
-    /// Received code 0 is normalized to 1 per PD R3.2 V1.2 Table 6.2.
+    /// Received code 0 is normalized to 1 per PD R3.3 V1.0 Table 6.2.
     pub revision: u8,
     /// Next SOP transmit ID after successful partner exchanges.
     pub next_tx_id: u8,
@@ -112,7 +112,7 @@ pub trait Driver {
     /// Milliseconds since the matching GoodCRC of the last successful transmit.
     /// Auto-retry drivers that finish confirmation after receiving GoodCRC must
     /// report that elapsed time so SenderResponseTimer is not restarted on return
-    /// (USB PD R3.2 V1.2 section 7.31.2). Other drivers default to zero.
+    /// (USB PD R3.3 V1.0 section 7.31.2). Other drivers default to zero.
     fn sender_response_elapsed_ms(&self) -> u64 {
         0
     }
@@ -134,7 +134,7 @@ pub trait Driver {
     /// Transmit a hard reset signal.
     fn transmit_hard_reset(&mut self) -> impl Future<Output = Result<(), DriverTxError>>;
 
-    /// BIST Carrier Mode (USB PD R3.2 V1.2 section 5.4.1): send the BMC carrier,
+    /// BIST Carrier Mode (USB PD R3.3 V1.0 section 5.4.1): send the BMC carrier,
     /// stop it within tBISTContMode (30-60 ms, section 7.31.6.2) and reset the PHY
     /// protocol state for PE_SNK_Transition_to_default without Hard Reset. Returns
     /// only after the carrier has stopped. `Discarded` means not supported or not

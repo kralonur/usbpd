@@ -165,7 +165,7 @@ bitfield!(
         pub unchunked_extended_messages_supported: bool @ 23,
         /// EPR mode capable
         pub epr_mode_capable: bool @ 22,
-        /// Output voltage in 25 mV units (per PD 3.2 Tab. 6.26).
+        /// Output voltage in 25 mV units (per PD 3.3 Table 6.22).
         /// The least two significant bits Shall be set to zero, making
         /// the effective voltage step size 100 mV.
         pub raw_output_voltage: u16 @ 9..=20,
@@ -441,7 +441,7 @@ impl PowerSource {
 
         let mut raw_current = current.get::<_50milliamperes>() as u16;
 
-        // The operating current is a 7 bit field (B6..0, in 50 mA units, per PD 3.2 Tab. 6.25).
+        // The operating current is a 7 bit field (B6..0, in 50 mA units, per PD 3.3 Table 6.21).
         // Clamp to the field width so values do not silently truncate to zero.
         if raw_current > 0x7f {
             error!("Clamping invalid PPS operating current: {} mA", 50 * raw_current);
@@ -466,7 +466,7 @@ impl PowerSource {
 
     /// Create a new EPR AVS request.
     ///
-    /// Per PD 3.2 Sec. 6.4.9, this creates an EPR_Request with an AVS RDO
+    /// Per PD 3.3 Sec. 6.4.8, this creates an EPR_Request with an AVS RDO
     /// and a copy of the requested PDO.
     #[cfg(feature = "epr")]
     pub fn new_epr_avs(

@@ -71,7 +71,7 @@ impl SinkDPM for DummySinkEprDevice {
         use crate::protocol_layer::message::data::request::{CurrentRequest, VoltageRequest};
 
         // Use the spec-compliant epr_pdos() method to get EPR PDOs at positions 8+
-        // Per PD 3.2 Sec. 6.5.15.1, EPR PDOs always start at position 8
+        // Per PD 3.3 Sec. 6.5.18, EPR PDOs always start at position 8
         let first_epr_pdo = source_capabilities
             .epr_pdos()
             .filter(|(_, pdo)| !pdo.is_zero_padding())

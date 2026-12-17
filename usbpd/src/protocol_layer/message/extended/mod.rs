@@ -1,6 +1,6 @@
 //! Definitions and implementations of extended messages.
 //!
-//! Per PD 3.2 Sec. 6.5.
+//! Per PD 3.3 Sec. 6.5.
 
 pub mod chunked;
 #[cfg(feature = "epr")]
@@ -17,31 +17,31 @@ use crate::protocol_layer::message::data;
 use crate::protocol_layer::message::data::sink_capabilities::MAX_CAPABILITIES_LEN;
 use crate::protocol_layer::message::header::ExtendedMessageType;
 
-/// Battery Capability Data Block length in bytes (Table 6.55).
+/// Battery Capability Data Block length in bytes (Table 6.64).
 pub const BATTERY_CAPABILITIES_LEN: usize = 9;
 
-/// Extended message payload types, per PD 3.2 Sec. 6.5.
+/// Extended message payload types, per PD 3.3 Sec. 6.5.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[allow(unused)]
 pub enum Extended {
-    /// Source Capabilities Extended Data Block (SCEDB, Table 6.50) as received:
+    /// Source Capabilities Extended Data Block (SCEDB, Table 6.59) as received:
     /// 25 bytes, or 24 from a Source without the EPR PDP byte.
     SourceCapabilitiesExtended(Vec<u8, 25>),
-    /// Get_Manufacturer_Info Data Block (Table 6.56): Target, Ref.
+    /// Get_Manufacturer_Info Data Block (Table 6.65): Target, Ref.
     GetManufacturerInfo([u8; 2]),
-    /// Manufacturer_Info Data Block (Table 6.57) as received: VID, PID and a
+    /// Manufacturer_Info Data Block (Table 6.66) as received: VID, PID and a
     /// string of up to 22 bytes (4..26 bytes).
     ManufacturerInfo(Vec<u8, 26>),
-    /// Get Battery Cap Data Block (GBCDB, Table 6.53): Battery Cap Ref.
+    /// Get Battery Cap Data Block (GBCDB, Table 6.62): Battery Cap Ref.
     GetBatteryCap([u8; 1]),
-    /// Get Battery Status Data Block (GBSDB, Table 6.54): Battery Status Ref.
+    /// Get Battery Status Data Block (GBSDB, Table 6.63): Battery Status Ref.
     GetBatteryStatus([u8; 1]),
-    /// Battery Capability Data Block (BCDB, Table 6.55), raw bytes.
+    /// Battery Capability Data Block (BCDB, Table 6.64), raw bytes.
     BatteryCapabilities([u8; BATTERY_CAPABILITIES_LEN]),
-    /// SOP Status Data Block (SDB, Table 6.51) as received: 7 bytes, or 5..6
+    /// SOP Status Data Block (SDB, Table 6.60) as received: 7 bytes, or 5..6
     /// from a Source of an earlier revision.
     Status(Vec<u8, 7>),
     /// Extended control message payload.
@@ -52,9 +52,9 @@ pub enum Extended {
     /// EPR sink capabilities list.
     #[cfg(feature = "epr")]
     EprSinkCapabilities(Vec<data::sink_capabilities::SinkPowerDataObject, MAX_CAPABILITIES_LEN>),
-    /// Sink Capabilities Extended Data Block (SKEDB, Table 6.61), raw bytes.
+    /// Sink Capabilities Extended Data Block (SKEDB, Table 6.70), raw bytes.
     SinkCapabilitiesExtended([u8; 24]),
-    /// PPS Status Data Block (PPSSDB, Table 6.58), raw bytes.
+    /// PPS Status Data Block (PPSSDB, Table 6.67), raw bytes.
     PpsStatus([u8; 4]),
     /// Unknown data type.
     Unknown,
@@ -106,7 +106,7 @@ impl Extended {
 
 impl Extended {
     /// An information block a Sink asks for, from a complete Data Block. Table
-    /// 6.48 (Data Size): bytes beyond the expected fields are Ignored; section
+    /// 6.57 (Data Size): bytes beyond the expected fields are Ignored; section
     /// 6.5: fields a later revision adds are Ignored, so a 24-byte PD R3.0 SCEDB
     /// is valid, and so is a 5- or 6-byte SDB. Shorter blocks are `None`.
     pub fn information(message_type: ExtendedMessageType, payload: &[u8]) -> Option<Self> {

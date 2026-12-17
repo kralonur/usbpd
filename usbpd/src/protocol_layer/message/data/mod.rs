@@ -1,6 +1,6 @@
 //! Definitions and implementations of data messages.
 //!
-//! Per PD 3.2 Sec. 6.4.
+//! Per PD 3.3 Sec. 6.4.
 use core::mem::size_of;
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -39,13 +39,13 @@ impl PdoKind for () {
     }
 }
 
-/// Data message payload types, per PD 3.2 Sec. 6.4.
+/// Data message payload types, per PD 3.3 Sec. 6.4.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[allow(unused)]
-// TODO: Add missing types per PD 3.2 Sec. 6.4 and Tab. 6.6.
+// TODO: Add missing types per PD 3.3 Sec. 6.4 and Table 6.5.
 pub enum Data {
     /// Source capabilities.
     SourceCapabilities(source_capabilities::SourceCapabilities),
@@ -56,13 +56,13 @@ pub enum Data {
     /// Used to enter, acknowledge or exit EPR mode.
     #[cfg(feature = "epr")]
     EprMode(epr_mode::EprModeDataObject),
-    /// Vendor defined messages (VDM), per PD 3.2 Sec. 6.4.9.
+    /// Vendor defined messages (VDM), per PD 3.3 Sec. 6.4.12.
     VendorDefined((vendor_defined::VdmHeader, Vec<u32, 7>)),
     /// Alert Data Object (ADO), Table 6.25. Additional objects are ignored.
     Alert(u32),
     /// Revision Message Data Object (RMDO), Table 6.31.
     Revision(u32),
-    /// Source_Info: SIDO1 and, from R3.2 V1.2, SIDO2 (Tables 6.29, 6.30).
+    /// Source_Info: SIDO1 and, when present, SIDO2 (Tables 6.29, 6.30).
     /// Further objects are ignored.
     SourceInfo(Vec<u32, 2>),
     /// BIST Data Object (BDO), Table 6.23. Test data objects are ignored.
@@ -128,7 +128,7 @@ impl Data {
             DataMessageType::EprRequest => {
                 let num_objects = message.header.num_objects();
                 trace!("EprRequest: num_objects={}, len={}", num_objects, len);
-                // Per PD 3.2 Sec. 6.4.9, EPR_Request always has 2 data objects
+                // Per PD 3.3 Sec. 6.4.8, EPR_Request always has 2 data objects
                 if num_objects == 2 && len >= 2 * PDO_SIZE {
                     let rdo = LittleEndian::read_u32(&payload[..PDO_SIZE]);
                     let raw_pdo = LittleEndian::read_u32(&payload[PDO_SIZE..2 * PDO_SIZE]);

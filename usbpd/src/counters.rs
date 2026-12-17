@@ -34,13 +34,13 @@ pub enum CounterType {
 impl Counter {
     /// Create a new counter of a provided type.
     pub fn new(counter_type: CounterType) -> Self {
-        // Per PD 3.2 Tab. 6.70
+        // Per PD 3.3 Table 7.12
         let max_value = match counter_type {
             CounterType::Busy => 5,
             CounterType::Caps => 50,
             CounterType::DiscoverIdentity => 20,
-            // Per PD 3.2 Tab. 6.70: nHardResetCount = 2
-            // Per PD 3.2 Sec. 8.3.3.3.8: Give up when HardResetCounter > nHardResetCount (i.e., > 2).
+            // Per PD 3.3 Table 7.12: nHardResetCount = 2
+            // Per PD 3.3 Sec. 9.2.4.8: Give up when HardResetCounter > nHardResetCount (i.e., > 2).
             // Since increment() returns Err on wrap (value becomes 0), we need max_value = 3
             // to allow counter values 1, 2, 3 before wrapping, giving 3 hard reset attempts.
             CounterType::HardReset => 3,

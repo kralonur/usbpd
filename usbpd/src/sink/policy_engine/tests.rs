@@ -294,7 +294,7 @@ async fn test_epr_negotiation() {
     eprintln!("\n=== Phase 1 Complete: SPR negotiation at 20V ===\n");
 
     // === Phase 2: EPR Mode Entry ===
-    // Per spec 8.3.3.26.2, EPR mode entry flow:
+    // Per spec 9.2.27.2, EPR mode entry flow:
     // 1. Sink sends EPR_Mode (Enter), starts SenderResponseTimer
     // 2. Source sends EnterAcknowledged
     // 3. Source performs cable discovery (we skip this in test)
@@ -378,7 +378,7 @@ async fn test_epr_negotiation() {
     eprintln!("=== Phase 2 Complete: EPR mode entry succeeded ===\n");
 
     // === Phase 3: Chunked EPR Source Capabilities ===
-    // This follows the real-world capture flow per USB PD spec 6.12.2.1.2:
+    // This follows the real-world capture flow per USB PD spec 9.1.2.1.2:
     // 1. Source sends chunk 0 -> Sink sends GoodCRC
     // 2. Sink sends Chunk Request (chunk=1) -> Source sends GoodCRC
     // 3. Source sends chunk 1 -> Sink sends GoodCRC
@@ -417,7 +417,7 @@ async fn test_epr_negotiation() {
         MessageType::Control(ControlMessageType::GoodCRC)
     ));
 
-    // Probe the Chunk Request message (per spec 6.12.2.1.2.4)
+    // Probe the Chunk Request message (per spec 9.1.2.1.2.4)
     // Chunk requests are parsed as ChunkedExtendedMessage error, so we use parse_extended_chunk
     let chunk_req_data = policy_engine.protocol_layer.driver().probe_transmitted_data();
     let (chunk_req_header, chunk_req_ext_header, _chunk_data) = Message::parse_extended_chunk(&chunk_req_data).unwrap();
@@ -530,7 +530,7 @@ async fn test_epr_negotiation() {
     eprintln!("=== Phase 4 Complete: EPR power negotiation at 28V/5A (140W) ===\n");
 
     // === Phase 5: EPR Keep-Alive ===
-    // Per USB PD spec 8.3.3.3.11, sink must send EprKeepAlive periodically in EPR mode.
+    // Per USB PD spec 9.2.4.11, sink must send EprKeepAlive periodically in EPR mode.
     // Real capture shows multiple keep-alive exchanges after EPR contract (lines 145-214).
     // We manually transition to EprKeepAlive state to test this flow, simulating multiple
     // keep-alive cycles to verify the sink continues sending them.
@@ -632,14 +632,30 @@ async fn test_epr_negotiation() {
 #[derive(Default)]
 struct ReadyRecorder<const CHUNKING: bool> {
     alerts: std::vec::Vec<u32>,
+    #[cfg(feature = "epr")]
+    entry_not_supported: bool,
+    #[cfg(feature = "epr")]
+    request_entry: bool,
 }
 impl<const CHUNKING: bool> SinkDpm for ReadyRecorder<CHUNKING> {}
 impl<const CHUNKING: bool> DrpDevicePolicyManager for ReadyRecorder<CHUNKING> {}
 #[cfg(feature = "epr")]
-impl<const CHUNKING: bool> EprDevicePolicyManager for ReadyRecorder<CHUNKING> {}
+impl<const CHUNKING: bool> EprDevicePolicyManager for ReadyRecorder<CHUNKING> {
+    async fn epr_mode_entry_not_supported(&mut self) {
+        self.entry_not_supported = true;
+    }
+}
 impl<const CHUNKING: bool> DevicePolicyManager for ReadyRecorder<CHUNKING> {
     const CHUNKING: bool = CHUNKING;
     const EPR: bool = cfg!(feature = "epr") && CHUNKING;
+    #[cfg(feature = "epr")]
+    async fn get_event(&mut self, _: &SourceCapabilities) -> super::Event {
+        if core::mem::take(&mut self.request_entry) {
+            super::Event::enter_epr_mode(140)
+        } else {
+            core::future::pending().await
+        }
+    }
     async fn alert(&mut self, alert_data_object: u32) {
         self.alerts.push(alert_data_object);
     }
@@ -679,6 +695,66 @@ fn transmitted(
     kinds
 }
 const GOOD_CRC: MessageType = MessageType::Control(ControlMessageType::GoodCRC);
+
+#[cfg(feature = "epr")]
+#[tokio::test]
+async fn epr_entry_requires_source_capable_bit() {
+    let mut engine = ready_engine::<true>();
+    engine.device_policy_manager.request_entry = true;
+    engine.run_step().await.unwrap();
+    assert!(matches!(engine.state, State::Ready(..)));
+    assert!(transmitted(&mut engine).is_empty());
+}
+
+#[cfg(feature = "epr")]
+#[tokio::test]
+async fn epr_not_supported_only_returns_to_spr_ready_before_ack() {
+    for acknowledged in [false, true] {
+        let mut engine = ready_engine::<true>();
+        let established = engine.established_request.unwrap();
+        engine.state = State::EprModeEntry(established, crate::units::Power::new::<uom::si::power::watt>(140));
+        simulate_source_control_message(&mut engine, ControlMessageType::GoodCRC, 0);
+        if acknowledged {
+            simulate_source_epr_mode_message(&mut engine, Action::EnterAcknowledged, 0);
+        }
+        simulate_source_control_message(&mut engine, ControlMessageType::NotSupported, 1);
+        engine.run_step().await.unwrap();
+        assert_eq!(engine.device_policy_manager.entry_not_supported, !acknowledged);
+        assert_eq!(engine.mode, super::Mode::Spr);
+        if acknowledged {
+            assert!(matches!(engine.state, State::SendSoftReset));
+        } else {
+            assert!(
+                matches!(engine.state, State::Ready(PowerSource::FixedVariableSupply(rdo), false) if rdo.0 == 0x1000_280a)
+            );
+            assert!(
+                matches!(engine.established_request, Some(PowerSource::FixedVariableSupply(rdo)) if rdo.0 == 0x1000_280a)
+            );
+            std::assert_eq!(
+                transmitted(&mut engine),
+                [MessageType::Data(DataMessageType::EprMode), GOOD_CRC]
+            );
+        }
+    }
+}
+
+#[cfg(feature = "epr")]
+#[tokio::test]
+async fn epr_capabilities_wait_rejects_spr_even_after_soft_reset() {
+    for state in [State::EprWaitForCapabilities, State::WaitForCapabilities] {
+        let mut engine = ready_engine::<true>();
+        engine.mode = super::Mode::Epr;
+        engine.recovering = matches!(state, State::WaitForCapabilities);
+        engine.state = state;
+        inject(
+            &mut engine,
+            source_header(1, 1, 0, false),
+            &0x0001_900au32.to_le_bytes(),
+        );
+        engine.run_step().await.unwrap();
+        assert!(matches!(engine.state, State::HardReset));
+    }
+}
 
 #[cfg(feature = "epr")]
 #[tokio::test]
@@ -781,7 +857,7 @@ async fn ready_get_sink_cap_extended_returns_one_padded_chunk() {
     std::assert_eq!(u16::from_le_bytes([bytes[0], bytes[1]]) & 0xf1ff, 0xf08f);
     std::assert_eq!(bytes[2..4], [0x18, 0x80]);
     std::assert_eq!(bytes[4..28], core::array::from_fn::<u8, 24, _>(|i| i as u8 + 1));
-    std::assert_eq!(bytes[28..], [0, 0], "Table 6.48: padded with 00h");
+    std::assert_eq!(bytes[28..], [0, 0], "Table 6.57: padded with 00h");
     // Without a Device Policy Manager SKEDB the request is unsupported.
     let mut engine = ready_engine::<false>();
     inject(&mut engine, source_header(22, 0, 1, false), &[]);
@@ -814,7 +890,7 @@ async fn epr_rejects_power_swap_without_leaving_the_contract() {
 #[tokio::test]
 async fn ready_dr_swap_and_vconn_swap_are_rejected_not_unsupported() {
     // Section 7.12.1: the DR_Swap recipient Shall send Accept, Wait or Reject.
-    // Section 7.13: a VCONN_Swap recipient that is not the VCONN Source Rejects.
+    // Section 7.13: a non-VCONN Source that cannot swap responds with Reject.
     for kind in [9, 11] {
         let mut engine = ready_engine::<true>();
         inject(&mut engine, source_header(kind, 0, 1, false), &[]);
@@ -832,7 +908,7 @@ async fn ready_dr_swap_and_vconn_swap_are_rejected_not_unsupported() {
 
 #[tokio::test]
 async fn bist_test_data_at_vsafe5v_sends_only_goodcrc_until_hard_reset() {
-    // Section 9.2.26.4.2: the fixture contract is object 1 (vSafe5V).
+    // Section 9.2.28.2: the fixture contract is object 1 (vSafe5V).
     let mut engine = ready_engine::<true>();
     let mut bist = 0x8000_0000u32.to_le_bytes().to_vec();
     bist.extend([0x55; 24]);
@@ -860,7 +936,7 @@ async fn bist_test_data_at_vsafe5v_sends_only_goodcrc_until_hard_reset() {
 
 #[tokio::test]
 async fn bist_carrier_mode_at_vsafe5v_transitions_to_default_without_hard_reset() {
-    // Section 9.2.26.4.1.1: carrier, then PE_SNK_Transition_to_default and
+    // Section 9.2.28.1.1: carrier, then PE_SNK_Transition_to_default and
     // PE_SNK_Startup; no Hard Reset, no contract until fresh Source_Capabilities.
     let mut engine = ready_engine::<true>();
     engine.protocol_layer.driver().bist_carrier = true;
@@ -947,7 +1023,7 @@ async fn without_chunking_layer_multi_chunk_messages_wait_then_get_not_supported
     engine.state = State::Ready(engine.established_request.unwrap(), false);
     engine.run_step().await.unwrap();
     std::assert!(matches!(engine.state, State::SendNotSupported(_)));
-    // Table 6.48: Invalid Chunk Number is Ignored; the next Message is serviced.
+    // Table 6.57: Invalid Chunk Number is Ignored; the next Message is serviced.
     engine.state = State::Ready(engine.established_request.unwrap(), false);
     inject(
         &mut engine,
@@ -1052,7 +1128,7 @@ async fn deferred_get_source_cap_returns_to_ready_instead_of_sending_again() {
 }
 
 // A Hard Reset here would drop an EPR voltage for a Message the Source's own
-// traffic merely Discarded (section 8.3.3.1); Ready retries it instead.
+// traffic merely Discarded (section 9.2.1); Ready retries it instead.
 #[cfg(feature = "epr")]
 #[tokio::test]
 async fn deferred_epr_keep_alive_or_exit_returns_to_ready_in_epr_mode() {
@@ -1195,7 +1271,7 @@ async fn get_pps_status_not_supported_or_timeout_returns_to_ready() {
 
 #[tokio::test]
 async fn get_pps_status_malformed_or_unexpected_reply_is_a_protocol_error() {
-    // Data Size 3 is not a PPSSDB (Table 6.58).
+    // Data Size 3 is not a PPSSDB (Table 6.67).
     let mut engine = pps_engine(PPS_CONTRACT);
     let body = [0x03, 0x80, 0xc2, 0x01, 0x28, 0, 0, 0];
     get_pps_status(&mut engine, 0, Some((source_header(12, 2, 1, true), &body)))
@@ -1635,7 +1711,7 @@ async fn get_source_cap_extended_reports_the_scedb_and_returns_to_ready() {
     use crate::sink::device_policy_manager::PartnerQuery::SourceCapabilitiesExtended as Sce;
     use crate::sink::device_policy_manager::QueryOutcome;
     // Section 6.5: a 24-byte PD R3.0 block, the 25-byte block, and a longer one
-    // whose extra byte is Ignored (Table 6.48 Data Size).
+    // whose extra byte is Ignored (Table 6.57 Data Size).
     for (size, kept) in [(24usize, 24usize), (25, 25), (26, 25)] {
         let mut engine = query_engine(Sce);
         let block: std::vec::Vec<u8> = (1..=size as u8).collect();
@@ -1683,7 +1759,7 @@ async fn get_manufacturer_info_asks_for_the_port_and_reports_the_block() {
     let (objects, body) = chunk(&block);
     let sent = query(&mut engine, Some((source_header(7, objects, 1, true), &body))).await;
     // Extended, one Data Object, PD3, Sink/UFP, type 00110b; Chunked Chunk 0
-    // of 2 bytes: Target 0 (Port), Ref 0 (Reserved), Table 6.56.
+    // of 2 bytes: Target 0 (Port), Ref 0 (Reserved), Table 6.65.
     std::assert_eq!(sent[0].len(), 6);
     std::assert_eq!(u16::from_le_bytes([sent[0][0], sent[0][1]]) & 0xf1ff, 0x9086);
     std::assert_eq!(sent[0][2..], [0x02, 0x80, 0, 0]);
@@ -1754,7 +1830,7 @@ async fn malformed_or_unexpected_query_answers_are_a_protocol_error() {
 async fn queries_need_pd3() {
     use crate::sink::device_policy_manager::{PartnerQuery, QueryOutcome};
     let mut engine = query_engine(PartnerQuery::Revision);
-    // PD2 Source_Capabilities select PD2 before the first Request (section 6.2.1.1.5).
+    // PD2 Source_Capabilities select PD2 before the first Request (section 6.1.3.1).
     let mut caps = DUMMY_CAPABILITIES;
     caps[0] = (caps[0] & !0xc0) | 0x40;
     engine.protocol_layer.driver().inject_received_data(&caps);
@@ -1799,7 +1875,7 @@ async fn deferred_query_returns_to_ready_without_using_a_message_id() {
 async fn get_source_info_reports_one_or_two_sidos_and_ignores_more() {
     use crate::sink::device_policy_manager::PartnerQuery::SourceInfo;
     use crate::sink::device_policy_manager::QueryOutcome;
-    // R3.1 Sources send SIDO1 only; R3.2 V1.2 adds SIDO2; further objects are Ignored.
+    // Accept legacy SIDO1-only messages and SIDO1 + SIDO2; ignore further objects (section 6.4.10).
     for objects in [
         &[0x8a8c_8c8cu32][..],
         &[0x8a8c_8c8c, 0x0001_1918],
