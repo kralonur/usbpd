@@ -48,6 +48,7 @@ pub enum TimerType {
     SinkTx,
     SwapSourceStart,
     VCONNDischarge,
+    /// Wait for PS_RDY during a VCONN swap (USB PD R3.2 V1.2, section 7.31.12.1).
     VCONNOn,
     VDMModeEntry,
     VDMModeExit,
@@ -88,7 +89,8 @@ impl TimerType {
             TimerType::SinkTx => 18,
             TimerType::SwapSourceStart => 20,
             TimerType::VCONNDischarge => 200,
-            TimerType::VCONNOn => 50,
+            // Nominal tVconnSourceTimeout in ms (Table 7.9), not the 50 ms source turn-on limit.
+            TimerType::VCONNOn => 150,
             TimerType::VDMModeEntry => 45,
             TimerType::VDMModeExit => 45,
             TimerType::VDMResponse => usbpd_traits::VDM_RESPONSE_MS,
