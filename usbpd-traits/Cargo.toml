@@ -17,3 +17,4 @@ defmt = ["dep:defmt"]
 
 [dependencies]
 defmt = { workspace = true, optional = true }
+thiserror.workspace = true
