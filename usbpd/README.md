@@ -18,21 +18,41 @@ USB PD PHYs.
   - the highest fixed voltage,
   - a specific fixed voltage and/or current, and
   - augmented PDOs (PPS or AVS).
+- SPR and EPR source mode
+- Dual-role port (DRP) support
 
-## Partner discovery
+## Feature selection
 
-The sink DPM can explicitly request `PartnerQuery::SinkCapabilities` or
-`PartnerQuery::DiscoverIdentity` from PD3 Ready without changing power or data
-role. Replies retain up to seven raw objects; identity includes its VDM header
-and only the VDOs actually received. NAK, BUSY, Not_Supported, deferral and
-timeout are separate outcomes, and the common SVDM version is retained until
-detach or Hard Reset. Identity uses VDMResponseTimer anchored to the request's GoodCRC.
-Callers still own partner-role eligibility, voltage limits and physical safety;
-these queries do not provide a source power supply or role-swap support.
+The default features are `epr` and `sink-role-swap`. Disable defaults for an SPR-only,
+fixed-role sink. Enable `epr` independently for EPR negotiation and chunked capability
+messages, or `sink-role-swap` for sink power, data and VCONN swaps and `DualRolePort`.
+A fixed-role sink still responds to incoming swap requests.
+
+When migrating a sink from the 2.x fork, implement `SinkDpm`, `DevicePolicyManager`
+and `DrpDevicePolicyManager`. With `epr`, move the EPR callbacks into
+`EprDevicePolicyManager`. The `inform` callback now takes an `Info` outcome as well as
+the capabilities. A successful `run()` return signals a role handoff, not a new contract.
+The optional driver hooks for cable discovery, BIST and timing remain available.
+
+## Known limitations
+
+- `Wait` message handling is incomplete.
+- Message-type coverage is incomplete.
+- The SPR/EPR source-mode policy engine is covered by host tests only.
 
 ## Usage
 
 Find usage examples for different platforms and modes in the [GitHub repository](https://github.com/elagil/usbpd/tree/main/examples).
+
+Quantities use [uom-ng](https://crates.io/crates/uom-ng), which evaluates supported integer
+conversion factors at compile time. Applications defining units or exchanging quantities with
+`usbpd` should use the same package under the `uom` dependency name:
+
+```sh
+cargo add uom-ng@0.39 --rename uom --no-default-features --features si,u32
+```
+
+Rust imports remain `uom::`. Quantities from the original `uom` package are distinct types.
 
 # Credit
 

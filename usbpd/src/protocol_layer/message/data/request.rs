@@ -11,6 +11,12 @@ use crate::_50milliamperes_mod::_50milliamperes;
 use crate::_250milliwatts_mod::_250milliwatts;
 use crate::units::{ElectricCurrent, ElectricPotential};
 
+#[cfg(feature = "epr")]
+pub mod epr;
+
+#[cfg(feature = "epr")]
+pub use epr::{EprRequestDataObject, new_epr_avs};
+
 bitfield! {
     #[derive(Clone, Copy, PartialEq, Eq)]
     #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -159,7 +165,7 @@ bitfield!(
         pub unchunked_extended_messages_supported: bool @ 23,
         /// EPR mode capable
         pub epr_mode_capable: bool @ 22,
-        /// Output voltage in 25 mV units (per USB PD 3.2 Table 6.26).
+        /// Output voltage in 25 mV units (per PD 3.2 Tab. 6.26).
         /// The least two significant bits Shall be set to zero, making
         /// the effective voltage step size 100 mV.
         pub raw_output_voltage: u16 @ 9..=20,
@@ -183,29 +189,6 @@ impl Avs {
     }
 }
 
-/// EPR Request containing RDO + copy of requested PDO for source verification.
-///
-/// Per USB PD 3.x Section 6.4.9, EPR_Request always has 2 data objects:
-/// - The Request Data Object (format depends on PDO type being requested)
-/// - Copy of the PDO being requested (for source verification)
-#[derive(Debug, Clone, Copy, PartialEq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct EprRequestDataObject {
-    /// The raw Request Data Object (format depends on PDO type being requested).
-    /// This could be a FixedVariableSupply RDO, Avs RDO, or other EPR RDO type.
-    pub rdo: u32,
-    /// Copy of the PDO being requested (for source verification)
-    pub pdo: source_capabilities::PowerDataObject,
-}
-
-impl EprRequestDataObject {
-    /// Get the object position from the RDO
-    pub fn object_position(&self) -> u8 {
-        RawDataObject(self.rdo).object_position()
-    }
-}
-
 /// Power requests towards the source.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -217,19 +200,21 @@ pub enum PowerSource {
     Pps(Pps),
     Avs(Avs),
     /// EPR Request: RDO + copy of requested PDO for source verification.
-    EprRequest(EprRequestDataObject),
+    #[cfg(feature = "epr")]
+    EprRequest(epr::EprRequestDataObject),
     Unknown(RawDataObject),
 }
 
 /// Errors that can occur during sink requests towards the source.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
     /// A requested (specific) voltage does not exist in the PDOs.
+    #[error("requested voltage does not match any source PDO")]
     VoltageMismatch,
 }
 
-/// Requestable voltage levels.
+/// Requestable voltage levels, either relative to the source capabilities or a specific value.
 #[derive(Debug)]
 pub enum VoltageRequest {
     /// The safe 5 V supply.
@@ -240,7 +225,7 @@ pub enum VoltageRequest {
     Specific(ElectricPotential),
 }
 
-/// Requestable currents.
+/// Requestable operating currents, either relative to the source capabilities or a specific value.
 #[derive(Debug)]
 pub enum CurrentRequest {
     /// The highest current that the source can supply.
@@ -262,6 +247,7 @@ impl PowerSource {
             PowerSource::Battery(p) => p.object_position(),
             PowerSource::Pps(p) => p.object_position(),
             PowerSource::Avs(p) => p.object_position(),
+            #[cfg(feature = "epr")]
             PowerSource::EprRequest(epr) => epr.object_position(),
             PowerSource::Unknown(p) => p.object_position(),
         }
@@ -269,18 +255,20 @@ impl PowerSource {
 
     /// Determine the data message type to use for this request.
     pub fn message_type(&self) -> crate::protocol_layer::message::header::DataMessageType {
-        match self {
-            PowerSource::EprRequest { .. } => crate::protocol_layer::message::header::DataMessageType::EprRequest,
-            _ => crate::protocol_layer::message::header::DataMessageType::Request,
+        #[cfg(feature = "epr")]
+        if let PowerSource::EprRequest { .. } = self {
+            return crate::protocol_layer::message::header::DataMessageType::EprRequest;
         }
+        crate::protocol_layer::message::header::DataMessageType::Request
     }
 
     /// Number of data objects required to encode this request.
     pub fn num_objects(&self) -> u8 {
-        match self {
-            PowerSource::EprRequest { .. } => 2,
-            _ => 1,
+        #[cfg(feature = "epr")]
+        if let PowerSource::EprRequest { .. } = self {
+            return 2;
         }
+        1
     }
 
     /// Find the highest fixed voltage that can be found in the source capabilities.
@@ -351,6 +339,7 @@ impl PowerSource {
                         trace!("Skip PDO, voltage out of range. {:?}", augmented);
                     }
                 }
+                #[cfg(feature = "epr")]
                 source_capabilities::Augmented::Epr(avs) => {
                     if avs.min_voltage() <= voltage && avs.max_voltage() >= voltage {
                         return Some(IndexedAugmented(augmented, index));
@@ -452,7 +441,8 @@ impl PowerSource {
 
         let mut raw_current = current.get::<_50milliamperes>() as u16;
 
-        // PPS operating current is a 7-bit field in 50 mA units.
+        // The operating current is a 7 bit field (B6..0, in 50 mA units, per PD 3.2 Tab. 6.25).
+        // Clamp to the field width so values do not silently truncate to zero.
         if raw_current > 0x7f {
             error!("Clamping invalid PPS operating current: {} mA", 50 * raw_current);
             raw_current = 0x7f;
@@ -476,60 +466,15 @@ impl PowerSource {
 
     /// Create a new EPR AVS request.
     ///
-    /// Per USB PD 3.x Section 6.4.9, this creates an EPR_Request with an AVS RDO
+    /// Per PD 3.2 Sec. 6.4.9, this creates an EPR_Request with an AVS RDO
     /// and a copy of the requested PDO.
+    #[cfg(feature = "epr")]
     pub fn new_epr_avs(
         current_request: CurrentRequest,
         voltage: ElectricPotential,
         source_capabilities: &source_capabilities::SourceCapabilities,
     ) -> Result<Self, Error> {
-        let selected = Self::find_augmented_pdo(source_capabilities, voltage);
-
-        if selected.is_none() {
-            return Err(Error::VoltageMismatch);
-        }
-
-        let IndexedAugmented(pdo, index) = selected.unwrap();
-        let max_current = match pdo {
-            source_capabilities::Augmented::Epr(avs) => avs.pd_power() / voltage,
-            _ => return Err(Error::VoltageMismatch),
-        };
-
-        let (current, mismatch) = match current_request {
-            CurrentRequest::Highest => (max_current, false),
-            CurrentRequest::Specific(x) => (x, x > max_current),
-        };
-
-        let mut raw_current = current.get::<_50milliamperes>() as u16;
-
-        if raw_current > 0x7f {
-            error!("Clamping invalid AVS current: {} mA", 50 * raw_current);
-            raw_current = 0x7f;
-        }
-
-        // AVS voltage is in 25 mV units with LSB 2 bits = 0 (effective 100 mV steps)
-        // Per USB PD 3.2 Table 6.26: "Output voltage in 25 mV units,
-        // the least two significant bits Shall be set to zero"
-        let raw_voltage = (voltage.get::<_25millivolts>() as u16) & !0x3;
-
-        let object_position = index + 1;
-        assert!(object_position > 0b0000 && object_position <= 0b1110);
-
-        // Build AVS RDO (Table 6.26)
-        let rdo = Avs(0)
-            .with_raw_output_voltage(raw_voltage)
-            .with_raw_operating_current(raw_current)
-            .with_object_position(object_position as u8)
-            .with_capability_mismatch(mismatch)
-            .with_no_usb_suspend(true)
-            .with_usb_communications_capable(true)
-            .with_epr_mode_capable(true)
-            .0;
-
-        // Copy of the PDO being requested
-        let pdo_copy = source_capabilities::PowerDataObject::Augmented(*pdo);
-
-        Ok(Self::EprRequest(EprRequestDataObject { rdo, pdo: pdo_copy }))
+        epr::new_epr_avs(current_request, voltage, source_capabilities)
     }
 }
 

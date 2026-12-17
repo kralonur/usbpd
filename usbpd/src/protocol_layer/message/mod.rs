@@ -5,9 +5,9 @@ pub mod extended;
 pub mod header;
 
 #[cfg(test)]
+#[cfg(feature = "epr")]
 mod epr_messages_test;
 
-use super::{EPR_CAPABILITIES_OBJECTS, MSG_HEADER_SIZE};
 use header::{Header, MessageType};
 
 use crate::protocol_layer::message::extended::ExtendedHeader;
@@ -106,7 +106,7 @@ impl Message {
         match self.payload.as_ref() {
             Some(Payload::Data(data)) => header_len + data.to_bytes(&mut buffer[header_len..]),
             Some(Payload::Extended(extended)) => {
-                // Per USB PD spec 6.2.1.2.1: use chunked mode for compatibility with more PHYs.
+                // Per PD 3.2 Sec. 6.2.1.2.1: use chunked mode for compatibility with more PHYs.
                 // Most power supplies don't support unchunked extended messages.
                 let extended_header = ExtendedHeader::new(extended.data_size())
                     .with_chunked(true)
@@ -137,19 +137,17 @@ impl Message {
                     .map(extended::Extended::ExtendedControl)
                     .unwrap_or(extended::Extended::Unknown)
             }
+            #[cfg(feature = "epr")]
             header::ExtendedMessageType::EprSourceCapabilities => {
-                // PD 3.2 §6.5.18: one to eleven complete PDOs. Never truncate a
-                // partial offer or collect unbounded input into a fixed-size Vec.
-                let (objects, remainder) = payload.as_chunks::<4>();
-                if !remainder.is_empty() || !(1..=EPR_CAPABILITIES_OBJECTS).contains(&objects.len()) {
-                    return extended::Extended::Unknown;
-                }
-                extended::Extended::EprSourceCapabilities(
-                    objects
-                        .iter()
-                        .map(|buf| data::source_capabilities::parse_raw_pdo(u32::from_le_bytes(*buf)))
-                        .collect(),
-                )
+                extended::epr::parse_pdos(payload, data::source_capabilities::parse_raw_pdo)
+                    .map(extended::Extended::EprSourceCapabilities)
+                    .unwrap_or(extended::Extended::Unknown)
+            }
+            #[cfg(feature = "epr")]
+            header::ExtendedMessageType::EprSinkCapabilities => {
+                extended::epr::parse_pdos(payload, data::sink_capabilities::parse_raw_pdo)
+                    .map(extended::Extended::EprSinkCapabilities)
+                    .unwrap_or(extended::Extended::Unknown)
             }
             // Table 6.58: the PPSSDB is exactly 4 bytes.
             header::ExtendedMessageType::PpsStatus => match <[u8; 4]>::try_from(payload) {
@@ -185,12 +183,10 @@ impl Message {
 
     /// Parse a message from a slice of bytes.
     pub fn from_bytes(data: &[u8]) -> Result<Self, ParseError> {
-        let (header, payload) = data
-            .split_at_checked(MSG_HEADER_SIZE)
-            .ok_or(ParseError::InvalidLength {
-                expected: MSG_HEADER_SIZE,
-                found: data.len(),
-            })?;
+        let (header, payload) = data.split_at_checked(Header::SIZE).ok_or(ParseError::InvalidLength {
+            expected: Header::SIZE,
+            found: data.len(),
+        })?;
         let message = Self::new(Header::from_bytes(header)?);
 
         match message.header.message_type() {

@@ -12,35 +12,41 @@ pub const SENDER_RESPONSE_MS: u64 = 30;
 /// 24–50 ms): the maximum, for partners that answer VDMs from software.
 pub const VDM_RESPONSE_MS: u64 = 50;
 
-/// Receive Error.
-#[derive(Debug, Clone, Copy)]
+/// Error type of driver receive operations.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum DriverRxError {
     /// Received message discarded, e.g. due to CRC errors.
+    #[error("received message discarded")]
     Discarded,
 
     /// Hard Reset received before or during reception.
+    #[error("hard reset received")]
     HardReset,
 }
 
-/// Transmit Error.
-#[derive(Debug, Clone, Copy)]
+/// Error type of driver transmit operations.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum DriverTxError {
     /// Concurrent receive in progress or excessive noise on the line.
+    #[error("transmission discarded")]
     Discarded,
 
     /// Hard Reset received before or during transmission.
+    #[error("hard reset received")]
     HardReset,
 
     /// The first Message of a Sink-initiated AMS was not sent: Rp was not
     /// SinkTxOK, or a SOP Message arrived first and the pending Message was
     /// Discarded (USB PD R3.2 V1.2 sections 7.2, 7.3). Nothing went on the wire.
+    #[error("transmission deferred")]
     Deferred,
 
     /// The Message went on the wire but no GoodCRC arrived after nRetryCount
     /// retries (section 6.6.9.1). A Protocol Error leading to Soft Reset
     /// (section 7.1.1), unlike `Discarded`, which may be a local fault.
+    #[error("transmission not acknowledged")]
     NotAcknowledged,
 }
 

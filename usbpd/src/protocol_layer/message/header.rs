@@ -1,6 +1,6 @@
 //! Definitions for a USB PD message header.
 //!
-//! See [6.2.1.1].
+//! Per PD 3.2 Sec. 6.2.1.1.
 use core::convert::TryFrom;
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -34,12 +34,15 @@ bitfield! {
         pub spec_revision: u8 [try_get SpecificationRevision, set SpecificationRevision] @ 6..=7,
         /// The port's data role (0 -> UFP, 1 -> DFP).
         pub port_data_role: bool [get DataRole, set DataRole] @ 5,
-        /// The type of message being sent. See [6.2.1.1.8] for details
+        /// The type of message being sent. See PD 3.2 Sec. 6.2.1.1.8 for details
         pub message_type_raw: u8 @ 0..=4,
     }
 }
 
 impl Header {
+    /// Size of the PD message header in bytes.
+    pub const SIZE: usize = 2;
+
     /// Create a header template with the given attributes.
     pub fn new_template(
         port_data_role: DataRole,
@@ -106,7 +109,7 @@ impl Header {
     /// Parse a header from its binary representation.
     pub fn from_bytes(buf: &[u8]) -> Result<Self, ParseError> {
         let bytes = buf.try_into().map_err(|_| ParseError::InvalidLength {
-            expected: super::super::MSG_HEADER_SIZE,
+            expected: Self::SIZE,
             found: buf.len(),
         })?;
         let header = Header(u16::from_le_bytes(bytes));
@@ -118,7 +121,7 @@ impl Header {
     /// Serialize the header to its binary representation.
     pub fn to_bytes(self, buf: &mut [u8]) -> usize {
         LittleEndian::write_u16(buf, self.0);
-        2
+        Self::SIZE
     }
 
     /// Extract the message type that the header encodes.
@@ -134,7 +137,7 @@ impl Header {
     }
 }
 
-/// Specification revieions.
+/// PD specification revision (PD 3.2 Sec. 1.4 Terms and Abbreviations).
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[allow(non_camel_case_types)]

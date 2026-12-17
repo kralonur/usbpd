@@ -4,14 +4,19 @@ use super::Sink;
 use crate::counters::{Counter, CounterType};
 use crate::dummy::{DUMMY_CAPABILITIES, DummyDriver, DummySinkDevice, DummyTimer, MAX_DATA_MESSAGE_SIZE};
 use crate::protocol_layer::message::data::Data;
+#[cfg(feature = "epr")]
 use crate::protocol_layer::message::data::epr_mode::Action;
 use crate::protocol_layer::message::data::request::PowerSource;
-use crate::protocol_layer::message::data::source_capabilities::{PowerDataObject, SourceCapabilities};
-use crate::protocol_layer::message::header::{
-    ControlMessageType, DataMessageType, ExtendedMessageType, Header, MessageType,
-};
+#[cfg(feature = "epr")]
+use crate::protocol_layer::message::data::source_capabilities::PowerDataObject;
+use crate::protocol_layer::message::data::source_capabilities::SourceCapabilities;
+#[cfg(feature = "epr")]
+use crate::protocol_layer::message::header::ExtendedMessageType;
+use crate::protocol_layer::message::header::{ControlMessageType, DataMessageType, Header, MessageType};
 use crate::protocol_layer::message::{Message, Payload};
-use crate::sink::device_policy_manager::PpsStatusOutcome;
+#[cfg(feature = "epr")]
+use crate::sink::device_policy_manager::EprDevicePolicyManager;
+use crate::sink::device_policy_manager::{DevicePolicyManager, DrpDevicePolicyManager, PpsStatusOutcome, SinkDpm};
 use crate::sink::policy_engine::State;
 
 fn get_policy_engine() -> Sink<DummyDriver<MAX_DATA_MESSAGE_SIZE>, DummyTimer, DummySinkDevice> {
@@ -27,7 +32,7 @@ fn source_capabilities_fixture() -> SourceCapabilities {
     capabilities
 }
 
-fn simulate_source_control_message<DPM: crate::sink::device_policy_manager::DevicePolicyManager>(
+fn simulate_source_control_message<DPM: SinkDpm>(
     policy_engine: &mut Sink<DummyDriver<MAX_DATA_MESSAGE_SIZE>, DummyTimer, DPM>,
     control_message_type: ControlMessageType,
     message_id: u8,
@@ -46,6 +51,7 @@ fn simulate_source_control_message<DPM: crate::sink::device_policy_manager::Devi
 
 /// Get a header template for simulating source messages (Source/Dfp roles).
 /// This flips the roles from the sink's perspective to simulate messages from the source.
+#[cfg(feature = "epr")]
 fn get_source_header_template() -> Header {
     use crate::protocol_layer::message::header::SpecificationRevision;
     use crate::{DataRole, PowerRole};
@@ -56,7 +62,8 @@ fn get_source_header_template() -> Header {
 
 /// Simulate an EPR Mode data message from the source with proper API.
 /// Returns the serialized bytes for assertion.
-fn simulate_source_epr_mode_message<DPM: crate::sink::device_policy_manager::DevicePolicyManager>(
+#[cfg(feature = "epr")]
+fn simulate_source_epr_mode_message<DPM: SinkDpm>(
     policy_engine: &mut Sink<DummyDriver<MAX_DATA_MESSAGE_SIZE>, DummyTimer, DPM>,
     action: Action,
     message_id: u8,
@@ -85,7 +92,8 @@ fn simulate_source_epr_mode_message<DPM: crate::sink::device_policy_manager::Dev
 
 /// Simulate an EprKeepAliveAck extended control message from the source.
 /// Returns the serialized bytes for assertion.
-fn simulate_epr_keep_alive_ack<DPM: crate::sink::device_policy_manager::DevicePolicyManager>(
+#[cfg(feature = "epr")]
+fn simulate_epr_keep_alive_ack<DPM: SinkDpm>(
     policy_engine: &mut Sink<DummyDriver<MAX_DATA_MESSAGE_SIZE>, DummyTimer, DPM>,
     message_id: u8,
 ) -> heapless::Vec<u8, MAX_DATA_MESSAGE_SIZE> {
@@ -205,6 +213,7 @@ async fn test_negotiation() {
     ));
 }
 
+#[cfg(feature = "epr")]
 #[tokio::test]
 async fn test_epr_negotiation() {
     use crate::dummy::{DUMMY_SPR_CAPS_EPR_CAPABLE, DummySinkEprDevice};
@@ -356,7 +365,7 @@ async fn test_epr_negotiation() {
     );
 
     // The single entry exchange reached EprWaitForCapabilities.
-    assert!(matches!(policy_engine.state, State::EprWaitForCapabilities(_)));
+    assert!(matches!(policy_engine.state, State::EprWaitForCapabilities));
     eprintln!("State after EnterSucceeded: {:?}", policy_engine.state);
 
     // Probe GoodCRC for EnterSucceeded
@@ -624,9 +633,13 @@ async fn test_epr_negotiation() {
 struct ReadyRecorder<const CHUNKING: bool> {
     alerts: std::vec::Vec<u32>,
 }
-impl<const CHUNKING: bool> crate::sink::device_policy_manager::DevicePolicyManager for ReadyRecorder<CHUNKING> {
+impl<const CHUNKING: bool> SinkDpm for ReadyRecorder<CHUNKING> {}
+impl<const CHUNKING: bool> DrpDevicePolicyManager for ReadyRecorder<CHUNKING> {}
+#[cfg(feature = "epr")]
+impl<const CHUNKING: bool> EprDevicePolicyManager for ReadyRecorder<CHUNKING> {}
+impl<const CHUNKING: bool> DevicePolicyManager for ReadyRecorder<CHUNKING> {
     const CHUNKING: bool = CHUNKING;
-    const EPR: bool = CHUNKING;
+    const EPR: bool = cfg!(feature = "epr") && CHUNKING;
     async fn alert(&mut self, alert_data_object: u32) {
         self.alerts.push(alert_data_object);
     }
@@ -650,25 +663,13 @@ fn ready_engine<const CHUNKING: bool>() -> Sink<DummyDriver<MAX_DATA_MESSAGE_SIZ
 fn source_header(kind: u16, objects: u16, id: u16, extended: bool) -> u16 {
     (extended as u16) << 15 | objects << 12 | id << 9 | 0x1a0 | kind
 }
-fn inject(
-    engine: &mut Sink<
-        DummyDriver<MAX_DATA_MESSAGE_SIZE>,
-        DummyTimer,
-        impl crate::sink::device_policy_manager::DevicePolicyManager,
-    >,
-    header: u16,
-    body: &[u8],
-) {
+fn inject(engine: &mut Sink<DummyDriver<MAX_DATA_MESSAGE_SIZE>, DummyTimer, impl SinkDpm>, header: u16, body: &[u8]) {
     let mut bytes = header.to_le_bytes().to_vec();
     bytes.extend_from_slice(body);
     engine.protocol_layer.driver().inject_received_data(&bytes);
 }
 fn transmitted(
-    engine: &mut Sink<
-        DummyDriver<MAX_DATA_MESSAGE_SIZE>,
-        DummyTimer,
-        impl crate::sink::device_policy_manager::DevicePolicyManager,
-    >,
+    engine: &mut Sink<DummyDriver<MAX_DATA_MESSAGE_SIZE>, DummyTimer, impl SinkDpm>,
 ) -> std::vec::Vec<MessageType> {
     let mut kinds = std::vec::Vec::new();
     while engine.protocol_layer.driver().has_transmitted_data() {
@@ -679,6 +680,7 @@ fn transmitted(
 }
 const GOOD_CRC: MessageType = MessageType::Control(ControlMessageType::GoodCRC);
 
+#[cfg(feature = "epr")]
 #[tokio::test]
 async fn malformed_epr_mode_responses_soft_reset_without_panicking() {
     use uom::si::power::watt;
@@ -698,6 +700,7 @@ async fn malformed_epr_mode_responses_soft_reset_without_panicking() {
 }
 
 // A reserved wire action/reason must not panic in the EPR state machine.
+#[cfg(feature = "epr")]
 #[tokio::test]
 async fn epr_entry_handles_reserved_actions_and_failure_reasons() {
     for action in [Action::Reserved(0), Action::Reserved(255), Action::EnterFailed] {
@@ -716,6 +719,7 @@ async fn epr_entry_handles_reserved_actions_and_failure_reasons() {
 }
 
 // Prevent raising VBUS when a source skips the mandatory entry acknowledgement.
+#[cfg(feature = "epr")]
 #[tokio::test]
 async fn epr_entry_requires_ack_before_succeeded() {
     let mut engine = ready_engine::<true>();
@@ -783,6 +787,28 @@ async fn ready_get_sink_cap_extended_returns_one_padded_chunk() {
     inject(&mut engine, source_header(22, 0, 1, false), &[]);
     engine.run_step().await.unwrap();
     std::assert!(matches!(engine.state, State::SendNotSupported(_)));
+}
+
+#[cfg(feature = "epr")]
+#[tokio::test]
+async fn epr_rejects_power_swap_without_leaving_the_contract() {
+    let mut engine = ready_engine::<true>();
+    engine.mode = super::Mode::Epr;
+    #[cfg(feature = "sink-role-swap")]
+    {
+        engine.dual_role = true;
+    }
+    simulate_source_control_message(&mut engine, ControlMessageType::PrSwap, 1);
+    engine.run_step().await.unwrap();
+    assert!(matches!(engine.state, State::RejectSwap(_)));
+    simulate_source_control_message(&mut engine, ControlMessageType::GoodCRC, 0);
+    engine.run_step().await.unwrap();
+    assert_eq!(
+        transmitted(&mut engine),
+        [GOOD_CRC, MessageType::Control(ControlMessageType::Reject)]
+    );
+    assert!(matches!(engine.state, State::Ready(..)));
+    assert_eq!(engine.mode, super::Mode::Epr);
 }
 
 #[tokio::test]
@@ -890,7 +916,7 @@ async fn ready_alert_bist_and_not_supported_get_goodcrc_only() {
 async fn epr_messages_are_unsupported_outside_epr_or_for_a_non_epr_sink() {
     // EPR_Mode outside EPR Mode is not an exit notification.
     let mut engine = ready_engine::<true>();
-    simulate_source_epr_mode_message(&mut engine, Action::Exit, 1);
+    inject(&mut engine, source_header(10, 1, 1, false), &[0, 0, 0, 5]); // EPR_Mode (Exit)
     engine.run_step().await.unwrap();
     std::assert!(matches!(engine.state, State::SendNotSupported(_)));
     // A sink that is not EPR capable does not answer EPR_Get_Sink_Cap.
@@ -962,7 +988,11 @@ impl usbpd_traits::Driver for DeferringDriver {
 struct DeferredRecorder {
     deferred: Option<PowerSource>,
 }
-impl crate::sink::device_policy_manager::DevicePolicyManager for DeferredRecorder {
+impl SinkDpm for DeferredRecorder {}
+impl DrpDevicePolicyManager for DeferredRecorder {}
+#[cfg(feature = "epr")]
+impl EprDevicePolicyManager for DeferredRecorder {}
+impl DevicePolicyManager for DeferredRecorder {
     async fn request_deferred(&mut self, requested: &PowerSource) {
         self.deferred = Some(*requested);
     }
@@ -1010,7 +1040,11 @@ async fn deferred_get_source_cap_returns_to_ready_instead_of_sending_again() {
     let established = PowerSource::FixedVariableSupply(FixedVariableSupply(0x1000_280a));
     engine.contract = super::Contract::Explicit;
     engine.established_request = Some(established);
-    engine.state = State::GetSourceCap(super::Mode::Epr, established);
+    #[cfg(feature = "epr")]
+    let mode = super::Mode::Epr;
+    #[cfg(not(feature = "epr"))]
+    let mode = super::Mode::Spr;
+    engine.state = State::GetSourceCap(mode, established);
     engine.run_step().await.unwrap();
     std::assert!(matches!(engine.state, State::Ready(_, false)));
     std::assert!(!engine.get_source_cap_pending);
@@ -1019,6 +1053,7 @@ async fn deferred_get_source_cap_returns_to_ready_instead_of_sending_again() {
 
 // A Hard Reset here would drop an EPR voltage for a Message the Source's own
 // traffic merely Discarded (section 8.3.3.1); Ready retries it instead.
+#[cfg(feature = "epr")]
 #[tokio::test]
 async fn deferred_epr_keep_alive_or_exit_returns_to_ready_in_epr_mode() {
     use crate::protocol_layer::message::data::request::FixedVariableSupply;
@@ -1065,7 +1100,11 @@ struct PpsStatusRecorder {
     ask: bool,
     outcomes: std::vec::Vec<PpsStatusOutcome>,
 }
-impl crate::sink::device_policy_manager::DevicePolicyManager for PpsStatusRecorder {
+impl SinkDpm for PpsStatusRecorder {}
+impl DrpDevicePolicyManager for PpsStatusRecorder {}
+#[cfg(feature = "epr")]
+impl EprDevicePolicyManager for PpsStatusRecorder {}
+impl DevicePolicyManager for PpsStatusRecorder {
     const CHUNKING: bool = false;
     const EPR: bool = false;
     async fn pps_status(&mut self, outcome: PpsStatusOutcome) {
@@ -1519,7 +1558,11 @@ struct QueryRecorder {
         crate::sink::device_policy_manager::QueryOutcome,
     )>,
 }
-impl crate::sink::device_policy_manager::DevicePolicyManager for QueryRecorder {
+impl SinkDpm for QueryRecorder {}
+impl DrpDevicePolicyManager for QueryRecorder {}
+#[cfg(feature = "epr")]
+impl EprDevicePolicyManager for QueryRecorder {}
+impl DevicePolicyManager for QueryRecorder {
     const CHUNKING: bool = false;
     const EPR: bool = false;
     async fn query(
@@ -1819,7 +1862,11 @@ struct SinkAlertRecorder {
     finished: usize,
     statuses: usize,
 }
-impl crate::sink::device_policy_manager::DevicePolicyManager for SinkAlertRecorder {
+impl SinkDpm for SinkAlertRecorder {}
+impl DrpDevicePolicyManager for SinkAlertRecorder {}
+#[cfg(feature = "epr")]
+impl EprDevicePolicyManager for SinkAlertRecorder {}
+impl DevicePolicyManager for SinkAlertRecorder {
     fn status(&self) -> Option<[u8; 7]> {
         Some([0, 2, 0, 0, 0, 0, 0])
     }
@@ -1952,4 +1999,77 @@ async fn sink_alert_pd2_and_sink_reserved_events_are_not_sent() {
         std::assert_eq!(engine.device_policy_manager.not_sent, 1);
         std::assert!(!engine.protocol_layer.driver().has_transmitted_data());
     }
+}
+
+/// During PR_Swap the GoodCRC still comes from the sink, but PS_RDY must come from the new source.
+#[cfg(feature = "sink-role-swap")]
+#[tokio::test]
+async fn power_swap_changes_header_only_after_acknowledging_source_off() {
+    let mut engine = ready_engine::<true>();
+    engine.dual_role = true;
+    engine.state = State::DrpSwap(super::SwapState::Power(super::PowerRoleSwap::TransitionToOff));
+    simulate_source_control_message(&mut engine, ControlMessageType::PsRdy, 0);
+    simulate_source_control_message(&mut engine, ControlMessageType::GoodCRC, 0);
+    engine.run_step().await.unwrap();
+    engine.run_step().await.unwrap();
+    engine.run_step().await.unwrap();
+
+    let driver = engine.protocol_layer.driver();
+    let ack = Message::from_bytes(&driver.probe_transmitted_data()).unwrap().header;
+    assert_eq!(ack.message_type(), GOOD_CRC);
+    assert!(matches!(ack.port_power_role(), crate::PowerRole::Sink));
+    let ready = Message::from_bytes(&driver.probe_transmitted_data()).unwrap().header;
+    assert_eq!(ready.message_type(), MessageType::Control(ControlMessageType::PsRdy));
+    assert!(matches!(ready.port_power_role(), crate::PowerRole::Source));
+    assert!(matches!(ready.port_data_role(), crate::DataRole::Ufp));
+}
+
+/// A successful `PR_Swap` handoff must exit the policy engine with
+/// `RunResult::SwapToSource` instead of continuing the loop.
+#[cfg(feature = "sink-role-swap")]
+#[tokio::test]
+async fn test_pr_swap_to_source_startup_exits() {
+    let mut policy_engine = get_policy_engine();
+    policy_engine.state = State::PrSwapToSourceStartup;
+
+    let result = policy_engine.run_step().await.unwrap();
+    assert!(
+        matches!(result, crate::PolicyEngineResult::Exit(crate::RunResult::SwapToSource)),
+        "run_step from PrSwapToSourceStartup must yield Exit(SwapToSource), got {:?}",
+        result
+    );
+}
+
+/// A malformed `EPR_Mode`-typed frame (payload length != 4 bytes) parses as `Data::Unknown` and must Soft Reset.
+#[cfg(feature = "epr")]
+#[tokio::test]
+async fn test_epr_mode_entry_unknown_payload_soft_resets() {
+    let mut policy_engine = ready_engine::<true>();
+    policy_engine.state = State::EprModeEntry(
+        policy_engine.established_request.unwrap(),
+        crate::units::Power::new::<uom::si::power::watt>(140),
+    );
+    simulate_source_control_message(&mut policy_engine, ControlMessageType::GoodCRC, 0);
+
+    // Malformed `EPR_Mode` frame from the source: valid header, payload shorter than one `EPR_Mode Data Object` (4 bytes),
+    // so it parses as `Data::Unknown`.
+    let source_header = get_source_header_template();
+    let header = Header::new_data(
+        source_header,
+        Counter::new_from_value(CounterType::MessageId, 0),
+        DataMessageType::EprMode,
+        1,
+    );
+    let mut buf = [0u8; MAX_DATA_MESSAGE_SIZE];
+    let len = Message::new(header).to_bytes(&mut buf);
+    policy_engine.protocol_layer.driver().inject_received_data(&buf[..len]);
+
+    // `EprModeEntry` sends `EPR_Mode (Enter)`, reads the malformed response and must not panic.
+    policy_engine.run_step().await.unwrap();
+
+    assert!(
+        matches!(policy_engine.state, State::SendSoftReset),
+        "malformed EPR_Mode payload must transition to SendSoftReset, got {:?}",
+        policy_engine.state
+    );
 }

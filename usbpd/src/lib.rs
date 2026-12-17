@@ -2,6 +2,9 @@
 //!
 //! Modeled after the Universal Serial Bus Power Delivery Specification: USB PD R3.2 v1.1 (2024/10).
 //!
+//! "PD 3.2" refers to the Universal Serial Bus Power Delivery Specification,
+//! Revision 3.2, Version 1.1 (2024/10), unless a later version is specified.
+//!
 //! The library implements:
 //! - A policy engine for each supported mode,
 //! - the protocol layer, and
@@ -9,9 +12,12 @@
 //!
 //! ## Currently supported modes
 //!
-//! - SPR Sink with helpers for requesting
-//! - A fixed supply
-//! - A Programmable Power Supply (PPS)
+//! - SPR and EPR sink mode, with helpers for requesting
+//!   - a fixed supply (highest or specific voltage and/or current),
+//!   - a Programmable Power Supply (PPS), and
+//!   - an Adjustable Voltage Supply (AVS),
+//! - SPR and EPR source mode, and
+//! - dual-role port (DRP) support.
 //!
 
 #![cfg_attr(not(test), no_std)]
@@ -24,6 +30,8 @@ extern crate uom;
 pub(crate) mod fmt;
 
 pub(crate) mod counters;
+#[cfg(feature = "sink-role-swap")]
+pub mod dual_role;
 pub mod protocol_layer;
 pub mod sink;
 pub mod source;
@@ -35,20 +43,17 @@ pub mod dummy;
 
 /// This module defines the CGS (centimeter-gram-second) unit system
 /// for use in the USB Power Delivery Protocol layer. These units are
-/// defined using the `uom` (units of measurement) library and are
+/// defined using [uom-ng](https://docs.rs/uom-ng) and are
 /// expressed as `u32` values for milliamps, millivolts, and microwatts.
 pub mod units {
+    /// One watt in the microwatt base unit used by this integer unit system.
+    pub const MICROWATTS_PER_WATT: u32 = 1_000_000;
+
     ISQ!(
         uom::si,
         u32,
         (millimeter, kilogram, second, milliampere, kelvin, mole, candela)
     );
-
-    /// Microwatts per watt: [`Power`]'s base unit in this system is the
-    /// microwatt. Integer code uses it instead of `uom`'s conversions, which
-    /// go through `f64` and link software floating point on targets without
-    /// a double-precision FPU.
-    pub const MICROWATTS_PER_WATT: u32 = 1_000_000;
 }
 
 /// Defines a unit for electric current in 50 mA steps.
@@ -82,7 +87,7 @@ pub mod _20millivolts_mod {
 }
 
 /// Defines a unit for electric potential in 25 mV steps.
-/// Used by AVS (Adjustable Voltage Supply) per USB PD 3.2 Table 6.26.
+/// Used by AVS (Adjustable Voltage Supply) per PD 3.2 Tab. 6.26.
 pub mod _25millivolts_mod {
     unit! {
         system: uom::si;
@@ -158,6 +163,47 @@ impl From<DataRole> for bool {
             DataRole::Dfp => true,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum Contract {
+    #[default]
+    Safe5V,
+    Implicit, // Only present after fast role swap. Limited to max. type C current.
+    TransitionToExplicit,
+    Explicit(crate::protocol_layer::message::data::request::PowerSource),
+
+    // FIXME: EPR support may use this enum
+    #[allow(unused)]
+    _Invalid,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+/// For defining Device Policy Managers' swap behavior
+pub enum SwapType {
+    /// DRP Data Role Swap (UFP <---> DFP)
+    Data,
+    /// DRP Power Role Swap (Source <---> Sink)
+    Power,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+/// Inner policy engine results to determine whether to exit the policy engine or not
+enum PolicyEngineResult {
+    Continue,
+    Exit(RunResult),
+}
+
+#[derive(Debug, Clone, Copy)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+/// Action to execute upon successfully exiting a port's policy engine handler
+pub enum RunResult {
+    /// DRP Sink -> Source
+    SwapToSource,
+    /// DRP Source -> Sink
+    SwapToSink,
 }
 
 #[cfg(test)]

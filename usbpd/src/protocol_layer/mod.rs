@@ -4,11 +4,13 @@
 //! - construction of messages,
 //! - message timers and timeouts,
 //! - message retry counters,
+//! - extended message chunking and assembly,
 //! - reset operation,
 //! - error handling,
 //! - state behaviour.
 
-mod epr;
+#[cfg(feature = "epr")]
+pub mod epr;
 pub mod message;
 
 use core::future::Future;
@@ -18,6 +20,7 @@ use embassy_futures::select::{Either, select};
 use heapless::{Deque, Vec};
 use message::Message;
 use message::data::{Data, request};
+#[cfg(feature = "epr")]
 use message::extended::extended_control::ExtendedControlMessageType;
 use message::header::{
     ControlMessageType, DataMessageType, ExtendedMessageType, Header, MessageType, SpecificationRevision,
@@ -34,14 +37,20 @@ use crate::timers::{Timer, TimerType};
 /// Maximum message size including headers and payload.
 const MAX_MESSAGE_SIZE: usize = 272;
 
+/// Capacity of the pending received-message queue.
+///
+/// Overflow indicates a misbehaving peer. Per PD 3.2 Sec. 6.12.2.2. If full drop oldest message per PD 3.2 Sec. 6.11.
+const PENDING_RX_CAPACITY: usize = 2;
+
 /// Size of the message header in bytes.
-const MSG_HEADER_SIZE: usize = 2;
+const MSG_HEADER_SIZE: usize = Header::SIZE;
 
 /// Size of the extended message header in bytes.
-const EXT_HEADER_SIZE: usize = 2;
+const EXT_HEADER_SIZE: usize = message::extended::ExtendedHeader::SIZE;
 /// Bytes per chunk (PD 3.2 §6.12.2).
-const CHUNK_DATA_SIZE: usize = message::extended::chunked::MAX_EXTENDED_MSG_CHUNK_LEN;
+const CHUNK_DATA_SIZE: usize = message::extended::MAX_EXTENDED_MSG_CHUNK_LEN;
 /// Maximum PDO count in EPR capability messages (PD 3.2 §6.5.18).
+#[cfg(feature = "epr")]
 const EPR_CAPABILITIES_OBJECTS: usize = 11;
 
 /// Errors that can occur in the protocol layer.
@@ -132,7 +141,41 @@ impl Default for Counters {
     }
 }
 
+/// Queue of messages received while this port was awaiting GoodCRC for its own transmission.
+///
+/// Per PD 3.2 Sec. 6.12.2.3.1 the receive state machine runs concurrently, so messages are acknowledged and stored for
+/// later delivery instead of being dropped.
+#[derive(Debug, Default)]
+struct PendingRx<const N: usize> {
+    // The queue of pending received messages.
+    queue: Deque<Message, N>,
+}
+
+impl<const N: usize> PendingRx<N> {
+    /// Park a message, dropping the oldest one on overflow (per PD 3.2 Sec. 6.11).
+    fn push(&mut self, message: Message) {
+        if self.queue.is_full() {
+            _ = self.queue.pop_front();
+            warn!("Pending received-message queue full, dropping oldest message");
+        }
+        _ = self.queue.push_back(message);
+    }
+
+    /// Take the oldest parked message, if any.
+    fn pop(&mut self) -> Option<Message> {
+        self.queue.pop_front()
+    }
+
+    /// Discard all parked messages (per PD 3.2 Sec. 6.12.2.3.2, layer reset for receive).
+    fn clear(&mut self) {
+        self.queue.clear();
+    }
+}
+
 /// The USB PD protocol layer.
+///
+/// Implements message-level state including message IDs, retries,
+/// `GoodCRC` handling (also via parked extended messages) and hard resets.
 #[derive(Debug)]
 pub(crate) struct ProtocolLayer<DRIVER: Driver, TIMER: Timer> {
     driver: DRIVER,
@@ -143,7 +186,7 @@ pub(crate) struct ProtocolLayer<DRIVER: Driver, TIMER: Timer> {
     chunking: bool,
     extended_rx_buffer: Vec<u8, MAX_MESSAGE_SIZE>,
     extended_rx_expected: Option<(ExtendedMessageType, u16, u8)>,
-    pending_rx: Deque<Message, 2>,
+    pending_rx: PendingRx<PENDING_RX_CAPACITY>,
     _timer: PhantomData<TIMER>,
 }
 
@@ -159,9 +202,13 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             chunking: true,
             extended_rx_buffer: Vec::new(),
             extended_rx_expected: None,
-            pending_rx: Deque::new(),
+            pending_rx: PendingRx::default(),
             _timer: PhantomData,
         }
+    }
+
+    pub fn deconstruct(self) -> DRIVER {
+        self.driver
     }
 
     /// Exclusive explicit-contract extension; no RX future is active here.
@@ -238,11 +285,21 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         &self.default_header
     }
 
-    /// Change the header's data role after a data role swap
-    /// FIXME: Use this after a data role swap
-    #[allow(unused)]
+    /// A power swap is not a detach: retain both the negotiated revision and the data role.
+    #[cfg(feature = "sink-role-swap")]
+    pub(crate) fn resume_after_swap(&mut self, header: Header) {
+        self.default_header = header;
+        self.revision_locked = true;
+    }
+
+    /// Change the header's data role after a data role swap.
     pub fn set_header_data_role(&mut self, role: crate::DataRole) {
         self.default_header.set_port_data_role(role);
+    }
+
+    /// Change the header's power role when the port takes over as source or sink.
+    pub fn set_header_power_role(&mut self, role: PowerRole) {
+        self.default_header.set_port_power_role(role);
     }
 
     fn get_message_buffer() -> [u8; MAX_MESSAGE_SIZE] {
@@ -303,11 +360,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
                 // The receive state machine remains active while waiting for GoodCRC.
                 // Acknowledge and park complete messages; do not park duplicates.
                 if !self.handle_rx_ack(&message).await? {
-                    if self.pending_rx.is_full() {
-                        _ = self.pending_rx.pop_front();
-                        warn!("Pending received-message queue full, dropping oldest message");
-                    }
-                    _ = self.pending_rx.push_back(message);
+                    self.pending_rx.push(message);
                 }
             }
         };
@@ -335,7 +388,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
     ///
     /// This catches common mistakes when constructing messages:
     /// - unchunked_extended_messages_supported should always be false
-    /// - AVS voltage LSB 2 bits should be zero (per USB PD 3.2 Table 6.22)
+    /// - AVS voltage LSB 2 bits should be zero (per PD 3.2 Tab. 6.26)
     ///
     /// Only validates outgoing messages - never called when parsing received data.
     /// Returns an error if validation fails, allowing the caller to handle it appropriately.
@@ -361,27 +414,8 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
                         return Err(TxError::AvsVoltageAlignmentInvalid);
                     }
                 }
-                PowerSource::EprRequest(epr) => {
-                    // Check the raw RDO for validation
-                    let rdo_bits = epr.rdo;
-                    let unchunked = (rdo_bits >> 23) & 1 == 1;
-                    if unchunked {
-                        return Err(TxError::UnchunkedExtendedMessagesNotSupported);
-                    }
-
-                    // The requested PDO identifies the RDO format, not the object position bits.
-                    if matches!(
-                        epr.pdo,
-                        message::data::source_capabilities::PowerDataObject::Augmented(
-                            message::data::source_capabilities::Augmented::Epr(_)
-                        )
-                    ) {
-                        let voltage = (rdo_bits >> 9) & 0xFFF;
-                        if (voltage as u16) & 0x3 != 0 {
-                            return Err(TxError::AvsVoltageAlignmentInvalid);
-                        }
-                    }
-                }
+                #[cfg(feature = "epr")]
+                PowerSource::EprRequest(epr) => epr::validate_epr_request(epr)?,
                 _ => {}
             }
         }
@@ -547,7 +581,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         // SenderResponseTimer) must not leave a continuation for the next one.
         self.reset_chunked_rx();
         loop {
-            if let Some(message) = self.pending_rx.pop_front() {
+            if let Some(message) = self.pending_rx.pop() {
                 // Already acknowledged and deduplicated; only apply post-receive checks.
                 self.detect_revision(message.header)?;
                 if matches!(
@@ -804,6 +838,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
     }
 
     /// Transmit an extended control message of the provided type.
+    #[cfg(feature = "epr")]
     pub async fn transmit_extended_control_message(
         &mut self,
         message_type: ExtendedControlMessageType,
@@ -1006,6 +1041,8 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
     ) -> Result<(), ProtocolError> {
         // Only sources can send capabilities
         debug_assert!(matches!(self.default_header.port_power_role(), PowerRole::Source));
+        // Per PD 3.2 Sec. 8.3.3.3.8: reject SPR capabilities containing EPR PDOs
+        #[cfg(feature = "epr")]
         if source_capabilities.has_epr_pdo_in_spr_positions() {
             return Err(ProtocolError::TxError(TxError::HardReset));
         }
@@ -1026,7 +1063,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
 #[repr(transparent)]
 #[derive(Debug)]
 /// The USB PD Protocol Layer for a `Sink`
-pub(crate) struct SinkProtocolLayer<DRIVER: Driver, TIMER: Timer>(ProtocolLayer<DRIVER, TIMER>);
+pub(crate) struct SinkProtocolLayer<DRIVER: Driver, TIMER: Timer>(pub(crate) ProtocolLayer<DRIVER, TIMER>);
 
 impl<DRIVER: Driver, TIMER: Timer> core::ops::Deref for SinkProtocolLayer<DRIVER, TIMER> {
     type Target = ProtocolLayer<DRIVER, TIMER>;
@@ -1047,6 +1084,10 @@ impl<DRIVER: Driver, TIMER: Timer> SinkProtocolLayer<DRIVER, TIMER> {
         Self(ProtocolLayer::new(driver, default_header))
     }
 
+    pub fn deconstruct(self) -> DRIVER {
+        self.0.deconstruct()
+    }
+
     /// Wait for the source to provide its capabilities.
     pub async fn wait_for_source_capabilities(&mut self) -> Result<Message, ProtocolError> {
         // Only sinks can await capabilities.
@@ -1055,6 +1096,7 @@ impl<DRIVER: Driver, TIMER: Timer> SinkProtocolLayer<DRIVER, TIMER> {
         self.receive_message_type(
             &[
                 MessageType::Data(message::header::DataMessageType::SourceCapabilities),
+                #[cfg(feature = "epr")]
                 MessageType::Extended(ExtendedMessageType::EprSourceCapabilities),
             ],
             TimerType::SinkWaitCap,
@@ -1079,7 +1121,7 @@ impl<DRIVER: Driver, TIMER: Timer> SinkProtocolLayer<DRIVER, TIMER> {
 #[repr(transparent)]
 #[derive(Debug)]
 /// The USB PD Protocol Layer for a `Source`
-pub(crate) struct SourceProtocolLayer<DRIVER: Driver, TIMER: Timer>(ProtocolLayer<DRIVER, TIMER>);
+pub(crate) struct SourceProtocolLayer<DRIVER: Driver, TIMER: Timer>(pub(crate) ProtocolLayer<DRIVER, TIMER>);
 
 impl<DRIVER: Driver, TIMER: Timer> core::ops::Deref for SourceProtocolLayer<DRIVER, TIMER> {
     type Target = ProtocolLayer<DRIVER, TIMER>;
@@ -1098,6 +1140,10 @@ impl<DRIVER: Driver, TIMER: Timer> SourceProtocolLayer<DRIVER, TIMER> {
     /// Create a new protocol layer from a driver and default header.
     pub fn new(driver: DRIVER, default_header: Header) -> Self {
         Self(ProtocolLayer::new(driver, default_header))
+    }
+
+    pub fn deconstruct(self) -> DRIVER {
+        self.0.deconstruct()
     }
 
     /// Wait for the sink to request a capability with a Request Message.
@@ -1130,9 +1176,11 @@ mod tests {
     };
     use crate::protocol_layer::message::Payload;
 
-    fn get_protocol_layer() -> ProtocolLayer<DummyDriver<MAX_DATA_MESSAGE_SIZE>, DummyTimer> {
+    fn get_protocol_layer(
+        driver: DummyDriver<MAX_DATA_MESSAGE_SIZE>,
+    ) -> ProtocolLayer<DummyDriver<MAX_DATA_MESSAGE_SIZE>, DummyTimer> {
         ProtocolLayer::new(
-            DummyDriver::new(),
+            driver,
             Header::new_template(
                 crate::DataRole::Ufp,
                 crate::PowerRole::Sink,
@@ -1144,7 +1192,7 @@ mod tests {
     #[tokio::test]
     async fn revision_lock_survives_soft_reset_but_not_hard_reset() {
         use super::message::header::{ControlMessageType, DataMessageType, SpecificationRevision};
-        let mut protocol = get_protocol_layer();
+        let mut protocol = get_protocol_layer(DummyDriver::new());
         let mut caps = DUMMY_CAPABILITIES;
         caps[0] = (caps[0] & !0xc0) | 0x40;
         protocol.driver.inject_received_data(&caps);
@@ -1271,10 +1319,14 @@ mod tests {
             (TimerType::SenderResponse, 29, 1),
             (TimerType::SenderResponse, 30, 0),
             (TimerType::SenderResponse, 45, 0),
+            (TimerType::VDMResponse, 15, 35),
+            (TimerType::VDMResponse, 55, 0),
             (TimerType::SinkWaitCap, 15, 465),
         ] {
-            let mut protocol =
-                ProtocolLayer::<_, RecordingTimer>::new(ElapsedDriver(elapsed), *get_protocol_layer().header());
+            let mut protocol = ProtocolLayer::<_, RecordingTimer>::new(
+                ElapsedDriver(elapsed),
+                *get_protocol_layer(DummyDriver::new()).header(),
+            );
             assert!(matches!(
                 protocol
                     .receive_message_type(
@@ -1290,7 +1342,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_it() {
-        let mut protocol_layer = get_protocol_layer();
+        let mut protocol_layer = get_protocol_layer(DummyDriver::new());
 
         protocol_layer.driver.inject_received_data(&DUMMY_CAPABILITIES);
         let message = protocol_layer.receive_message().await.unwrap();
@@ -1302,5 +1354,230 @@ mod tests {
         } else {
             panic!()
         }
+    }
+
+    /// Build a `GoodCRC` frame acknowledging `message_id` (per PD 3.2 Sec. 6.3.1).
+    fn good_crc_bytes(message_id: u8) -> [u8; 2] {
+        // Header: Control `GoodCRC` (raw type 1), num_objects = 0, spec rev 3.x,
+        // power role sink (0), data role UFP (0). Little-endian on the wire.
+        let header = 0x0001u16 | ((message_id as u16) << 9) | (0b10 << 6);
+        [(header & 0xFF) as u8, (header >> 8) as u8]
+    }
+
+    /// Build a `Source_Capabilities` frame with the fixed 5 V / 3 A PDO.
+    fn source_caps_bytes(message_id: u8) -> [u8; 6] {
+        // Header: Data `Source_Capabilities` (raw type 1), num_objects = 1,
+        // spec rev 3.x, power role sink (0), data role UFP (0), followed by one
+        // PDO from DUMMY_CAPABILITIES. Little-endian on the wire.
+        let header = 0x1000u16 | ((message_id as u16) << 9) | (0b10 << 6) | 0b0_0001;
+        let mut buffer = [0u8; 6];
+        buffer[0] = (header & 0xFF) as u8;
+        buffer[1] = (header >> 8) as u8;
+        buffer[2..6].copy_from_slice(&DUMMY_CAPABILITIES[2..6]);
+        buffer
+    }
+
+    fn transmit_get_source_cap_message() -> super::message::Message {
+        super::message::Message::new(Header::new_control(
+            Header::new_template(
+                crate::DataRole::Ufp,
+                crate::PowerRole::Sink,
+                super::message::header::SpecificationRevision::R3_X,
+            ),
+            crate::counters::Counter::new(crate::counters::CounterType::MessageId),
+            super::message::header::ControlMessageType::GetSourceCap,
+        ))
+    }
+
+    /// Build a serialized single-chunk Extended_Control (`EPR_KeepAlive_Ack`) frame from the partner,
+    /// exercising the extended-message parking path during a `GoodCRC` wait.
+    fn extended_control_bytes(message_id: u8) -> [u8; 8] {
+        use byteorder::{ByteOrder, LittleEndian};
+
+        use crate::protocol_layer::message::extended::ExtendedHeader;
+        use crate::protocol_layer::message::extended::extended_control::{ExtendedControl, ExtendedControlMessageType};
+
+        // Header: Extended Extended_Control (raw type 16), spec rev 3.x.
+        let header = Header::new_extended(
+            Header::new_template(
+                crate::DataRole::Dfp,
+                crate::PowerRole::Source,
+                super::message::header::SpecificationRevision::R3_X,
+            ),
+            crate::counters::Counter::new_from_value(crate::counters::CounterType::MessageId, message_id),
+            super::message::header::ExtendedMessageType::ExtendedControl,
+            1,
+        );
+
+        // Extended header: data size 2, single chunk 0 (fits in one chunk).
+        let ext_header = ExtendedHeader::new(2).with_chunked(true).with_chunk_number(0);
+        let control = ExtendedControl::default().with_message_type(ExtendedControlMessageType::EprKeepAliveAck);
+
+        let mut buffer = [0u8; 8];
+        let mut offset = header.to_bytes(&mut buffer);
+        offset += ext_header.to_bytes(&mut buffer[offset..]);
+        LittleEndian::write_u16(&mut buffer[offset..], control.0);
+        buffer
+    }
+
+    #[tokio::test]
+    async fn test_non_goodcrc_during_goodcrc_wait_is_parked_and_acked() {
+        let mut protocol_layer = get_protocol_layer(DummyDriver::new());
+
+        protocol_layer.driver.inject_received_data(&source_caps_bytes(7));
+        protocol_layer.driver.inject_received_data(&good_crc_bytes(0));
+
+        let result = protocol_layer.transmit(transmit_get_source_cap_message()).await;
+        result.unwrap();
+
+        // The only transmitted frames are our own Get_Source_Cap and the
+        // GoodCRC acking the partner's Source_Capabilities; no retransmission.
+        let own = protocol_layer.driver.probe_transmitted_data();
+        let own = super::message::Message::from_bytes(&own).unwrap();
+        assert_eq!(
+            own.header.message_type(),
+            super::message::header::MessageType::Control(super::message::header::ControlMessageType::GetSourceCap)
+        );
+        let good_crc = protocol_layer.driver.probe_transmitted_data();
+        let ack = super::message::Message::from_bytes(&good_crc).unwrap();
+        assert_eq!(
+            ack.header.message_type(),
+            super::message::header::MessageType::Control(super::message::header::ControlMessageType::GoodCRC)
+        );
+        assert_eq!(ack.header.message_id(), 7);
+        assert!(!protocol_layer.driver.has_transmitted_data());
+
+        // The parked Source_Capabilities is delivered intact afterwards.
+        let message = protocol_layer.receive_message().await.unwrap();
+        assert_eq!(
+            message.header.message_type(),
+            super::message::header::MessageType::Data(super::message::header::DataMessageType::SourceCapabilities)
+        );
+        assert_eq!(message.header.message_id(), 7);
+        assert!(matches!(
+            message.payload,
+            Some(Payload::Data(Data::SourceCapabilities(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_extended_message_during_goodcrc_wait_is_parked_and_acked() {
+        let mut protocol_layer = get_protocol_layer(DummyDriver::new());
+
+        protocol_layer.driver.inject_received_data(&extended_control_bytes(3));
+        protocol_layer.driver.inject_received_data(&good_crc_bytes(0));
+
+        let result = protocol_layer.transmit(transmit_get_source_cap_message()).await;
+        result.unwrap();
+
+        // Transmitted frames: our own Get_Source_Cap, then the GoodCRC
+        // acknowledging the partner's Extended_Control; no retransmission.
+        let own = protocol_layer.driver.probe_transmitted_data();
+        assert_eq!(
+            super::message::Message::from_bytes(&own).unwrap().header.message_type(),
+            super::message::header::MessageType::Control(super::message::header::ControlMessageType::GetSourceCap)
+        );
+        let good_crc = protocol_layer.driver.probe_transmitted_data();
+        let ack = super::message::Message::from_bytes(&good_crc).unwrap();
+        assert_eq!(
+            ack.header.message_type(),
+            super::message::header::MessageType::Control(super::message::header::ControlMessageType::GoodCRC)
+        );
+        assert_eq!(ack.header.message_id(), 3);
+        assert!(!protocol_layer.driver.has_transmitted_data());
+
+        // The parked Extended_Control is delivered intact afterwards.
+        let message = protocol_layer.receive_message().await.unwrap();
+        assert_eq!(message.header.message_id(), 3);
+        assert_eq!(
+            message.header.message_type(),
+            super::message::header::MessageType::Extended(super::message::header::ExtendedMessageType::ExtendedControl)
+        );
+        assert!(matches!(
+            message.payload,
+            Some(super::message::Payload::Extended(
+                super::message::extended::Extended::ExtendedControl(_)
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_mismatched_goodcrc_retries() {
+        let mut protocol_layer = get_protocol_layer(DummyDriver::new());
+
+        // Wrong acknowledgment followed by the correct one (original message id 0).
+        protocol_layer.driver.inject_received_data(&good_crc_bytes(5));
+        protocol_layer.driver.inject_received_data(&good_crc_bytes(0));
+
+        let result = protocol_layer.transmit(transmit_get_source_cap_message()).await;
+        result.unwrap();
+
+        // The original frame and one retry share the same MessageID.
+        let first = protocol_layer.driver.probe_transmitted_data();
+        let second = protocol_layer.driver.probe_transmitted_data();
+        assert_eq!(first, second);
+        let message = super::message::Message::from_bytes(&first).unwrap();
+        assert_eq!(message.header.message_id(), 0);
+        assert!(!protocol_layer.driver.has_transmitted_data());
+    }
+
+    #[tokio::test]
+    async fn test_two_messages_parked_in_order() {
+        let mut protocol_layer = get_protocol_layer(DummyDriver::new());
+
+        protocol_layer.driver.inject_received_data(&source_caps_bytes(0));
+        protocol_layer.driver.inject_received_data(&source_caps_bytes(1));
+        protocol_layer.driver.inject_received_data(&good_crc_bytes(0));
+
+        let result = protocol_layer.transmit(transmit_get_source_cap_message()).await;
+        result.unwrap();
+
+        // Transmitted frames: our own Get_Source_Cap, then one GoodCRC per
+        // partner message, in arrival order.
+        let own = protocol_layer.driver.probe_transmitted_data();
+        assert_eq!(
+            super::message::Message::from_bytes(&own).unwrap().header.message_type(),
+            super::message::header::MessageType::Control(super::message::header::ControlMessageType::GetSourceCap)
+        );
+        let good_crc = protocol_layer.driver.probe_transmitted_data();
+        assert_eq!(
+            super::message::Message::from_bytes(&good_crc)
+                .unwrap()
+                .header
+                .message_id(),
+            0
+        );
+        let good_crc = protocol_layer.driver.probe_transmitted_data();
+        assert_eq!(
+            super::message::Message::from_bytes(&good_crc)
+                .unwrap()
+                .header
+                .message_id(),
+            1
+        );
+        assert!(!protocol_layer.driver.has_transmitted_data());
+
+        // Both parked messages are delivered in order with matching ids.
+        let first = protocol_layer.receive_message().await.unwrap();
+        let second = protocol_layer.receive_message().await.unwrap();
+        assert_eq!(first.header.message_id(), 0);
+        assert_eq!(second.header.message_id(), 1);
+    }
+
+    #[test]
+    fn test_pending_rx_overflow_drops_oldest() {
+        let mut pending = super::PendingRx::<{ super::PENDING_RX_CAPACITY }>::default();
+
+        // Push messages with MessageIDs 1, 2, 3; capacity is 2, so the third
+        // push overflows and drops the MessageID 1 message.
+        for message_id in 1..4u16 {
+            let header = super::message::header::Header((message_id << 9) | 0x0001);
+            pending.push(super::message::Message::new(header));
+        }
+
+        assert_eq!(2, pending.queue.len());
+        assert_eq!(Some(2), pending.pop().map(|message| message.header.message_id()));
+        assert_eq!(Some(3), pending.pop().map(|message| message.header.message_id()));
+        assert!(pending.queue.is_empty());
     }
 }

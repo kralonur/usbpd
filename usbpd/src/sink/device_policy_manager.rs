@@ -4,8 +4,12 @@
 //! or renegotiate the power contract.
 use core::future::Future;
 
-use crate::protocol_layer::message::data::{epr_mode, request, sink_capabilities, source_capabilities};
+use crate::protocol_layer::message::data::{request, sink_capabilities, source_capabilities};
+#[cfg(feature = "epr")]
+pub use crate::sink::epr_device_policy_manager::EprDevicePolicyManager;
+#[cfg(feature = "epr")]
 use crate::units::Power;
+use crate::{DataRole, SwapType};
 
 /// Events that the device policy manager can send to the policy engine.
 #[derive(Debug)]
@@ -17,23 +21,26 @@ pub enum Event {
     /// Request EPR source capabilities (when already in EPR mode).
     ///
     /// Sends EprGetSourceCap extended control message.
-    /// See [8.3.3.8.1]
+    /// Per PD 3.2 Sec. 8.3.3.8.1.
+    #[cfg(feature = "epr")]
     RequestEprSourceCapabilities,
     /// Enter EPR mode with the specified operational PDP.
     ///
     /// Initiates EPR mode entry sequence (EPR_Mode Enter -> EnterAcknowledged -> EnterSucceeded).
     /// After successful entry, source automatically sends EPR_Source_Capabilities.
     ///
-    /// Per USB PD spec 6.4.10, the Data field in EPR_Mode(Enter) shall be set to the
-    /// EPR Sink Operational PDP. For example, a 28V × 5A = 140W device should pass 140W.
+    /// Per PD 3.2 Sec. 6.4.10, the Data field in EPR_Mode(Enter) shall be set to the
+    /// EPR Sink Operational PDP. For example, a 28 V × 5 A = 140 W device should pass 140 W.
     ///
-    /// See spec Table 8.39: "Steps for Entering EPR Mode (Success)"
+    /// Per PD 3.2 Tab. 8.39, "Steps for Entering EPR Mode (Success)"
+    #[cfg(feature = "epr")]
     EnterEprMode(Power),
     /// Exit EPR mode (sink-initiated).
     ///
     /// Sends EPR_Mode (Exit) message to source, then waits for Source_Capabilities.
     /// After receiving caps, negotiation proceeds as normal SPR negotiation.
-    /// See spec Table 8.46: "Steps for Exiting EPR Mode (Sink Initiated)"
+    /// Per PD 3.2 Tab. 8.46, "Steps for Exiting EPR Mode (Sink Initiated)"
+    #[cfg(feature = "epr")]
     ExitEprMode,
     /// Explicit bounded cable discovery, through the exclusive driver handoff.
     DiscoverCable,
@@ -51,8 +58,18 @@ pub enum Event {
     /// OVP, input change, thermal operating-condition change or OTP (bits 30..27).
     /// Battery and Extended Alert Events are not implemented by this path.
     SendSinkAlert(u32),
+    /// Indicate that a Vconn swap needs to be done
+    RequestVconnSwap,
+    /// DRP Request that a data role swap be done
+    RequestDataRoleSwap,
+    /// DRP Request that a power role swap be done
+    RequestPowerRoleSwap,
+    /// DRP Indicate that a fast power role swap needs to be attempted
+    /// due to the CC line going low
+    FastPowerRoleSwap,
 }
 
+#[cfg(feature = "epr")]
 impl Event {
     /// Enter with the SKEDB operational PDP in whole watts (section 6.4.10).
     pub fn enter_epr_mode(operational_pdp_w: u8) -> Self {
@@ -131,6 +148,31 @@ pub enum PpsStatusOutcome {
     NotSent,
 }
 
+/// Information that the policy engine will publish to the DPM
+#[derive(Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
+pub enum Info {
+    /// Request is not supported by the Source
+    NotSupportedReceived,
+    /// A requested `Get_Source_Cap` response timed out without capabilities
+    /// (per PD 3.2 Sec. 8.3.3.3.12, the DPM Shall be informed of the outcome).
+    GetSourceCapTimeout,
+    /// No special information (because `SourceCapabilities` is always sent)
+    None,
+}
+
+// FIXME: Use trait aliasing once stable: https://github.com/rust-lang/rust/issues/41517
+/// Full implementation for the sink device policy manager.
+/// The default implementations of the traits will handle the case where a feature is unsupported.
+#[cfg(feature = "epr")]
+pub trait SinkDpm: DevicePolicyManager + EprDevicePolicyManager + DrpDevicePolicyManager {}
+
+/// Full implementation for the sink device policy manager.
+/// The default implementations of the traits will handle the case where a feature is unsupported.
+#[cfg(not(feature = "epr"))]
+pub trait SinkDpm: DevicePolicyManager + DrpDevicePolicyManager {}
+
 /// Trait for the device policy manager.
 ///
 /// This entity commands the policy engine and enforces device policy.
@@ -142,7 +184,7 @@ pub trait DevicePolicyManager {
 
     /// Whether this sink is EPR capable. A sink that is not answers EPR
     /// requests and capabilities as unsupported (Table 7.4).
-    const EPR: bool = true;
+    const EPR: bool = cfg!(feature = "epr");
 
     /// Revision Message Data Object (Table 6.31) returned for Get_Revision.
     fn revision(&self) -> u32 {
@@ -188,7 +230,11 @@ pub trait DevicePolicyManager {
     }
 
     /// Inform the device about source capabilities, e.g. after a request.
-    fn inform(&mut self, _source_capabilities: &source_capabilities::SourceCapabilities) -> impl Future<Output = ()> {
+    fn inform(
+        &mut self,
+        _source_capabilities: &source_capabilities::SourceCapabilities,
+        _info: Info,
+    ) -> impl Future<Output = ()> {
         async {}
     }
 
@@ -247,7 +293,7 @@ pub trait DevicePolicyManager {
 
     /// Notify the device that a hard reset has occurred.
     ///
-    /// Per USB PD Spec R3.2 Section 8.3.3.3.9, on entry to PE_SNK_Transition_to_default:
+    /// Per PD 3.2 Sec. 8.3.3.3.9, on entry to PE_SNK_Transition_to_default:
     /// - The sink shall transition to default power level (vSafe5V)
     /// - Local hardware should be reset
     /// - Port data role should be set to UFP
@@ -255,22 +301,6 @@ pub trait DevicePolicyManager {
     /// The device should prepare for VBUS going to vSafe0V and then back to vSafe5V.
     /// This callback should return when the device has reached the default level.
     fn hard_reset(&mut self) -> impl Future<Output = ()> {
-        async {}
-    }
-
-    /// Notify the device that EPR mode entry failed.
-    ///
-    /// Per USB PD Spec R3.2 Section 8.3.3.26.2.1, when the source responds with
-    /// EPR_Mode (Enter Failed), the sink transitions to soft reset. This callback
-    /// informs the DPM of the failure reason before the soft reset occurs.
-    ///
-    /// The failure reasons are defined in Table 6.50 and include:
-    /// - Cable not EPR capable
-    /// - Source failed to become VCONN source
-    /// - EPR capable bit not set in RDO
-    /// - Source unable to enter EPR mode (sink may retry later)
-    /// - EPR capable bit not set in PDO
-    fn epr_mode_entry_failed(&mut self, _reason: epr_mode::DataEnterFailed) -> impl Future<Output = ()> {
         async {}
     }
 
@@ -283,33 +313,27 @@ pub trait DevicePolicyManager {
 
     /// Get the sink's power capabilities.
     ///
-    /// Per USB PD Spec R3.2 Section 6.4.1.6, sinks respond to Get_Sink_Cap messages
+    /// Per PD 3.2 Sec. 6.4.1.6, sinks respond to Get_Sink_Cap messages
     /// with a Sink_Capabilities message containing PDOs describing what power levels
     /// the sink can operate at.
     ///
     /// All sinks shall minimally offer one PDO at vSafe5V. The default implementation
-    /// returns a single 5V @ 100mA PDO.
+    /// returns a single 5 V @ 100 mA PDO.
     fn sink_capabilities(&self) -> sink_capabilities::SinkCapabilities {
         // Default: 5V @ 100mA (1A = 100 * 10mA)
         sink_capabilities::SinkCapabilities::new_vsafe5v_only(100)
     }
 
-    /// EPR Sink_Capabilities, including zero padding through position seven
-    /// and EPR objects starting at position eight (section 6.5.15.1).
-    /// This is separate from the seven-object SPR advertisement.
-    fn epr_sink_capabilities(&self) -> sink_capabilities::SinkCapabilities {
-        self.sink_capabilities()
+    /// Evaluate whether a vconn swap can be done by the device or not.
+    ///
+    /// Note: Wait responses are not supported. The PE answers `Accept` (true) or `Reject` (false).
+    fn evaluate_vconn_swap_request(&mut self) -> impl Future<Output = bool> {
+        async { false }
     }
 
-    /// Successful EPR mode entry or commanded exit. Hard Reset is reported
-    /// through `hard_reset` instead; Soft Reset does not leave EPR mode.
-    fn epr_mode_changed(&mut self, _active: bool) -> impl Future<Output = ()> {
-        async {}
-    }
-
-    /// Entry ended without a source failure reason (timeout or unsent Enter).
-    fn epr_mode_entry_aborted(&mut self, _deferred: bool) -> impl Future<Output = ()> {
-        async {}
+    /// Set port to drive VCONN to 5 V (true) or not (false)
+    fn drive_vconn(&mut self, _on: bool) -> impl Future<Output = Result<(), ()>> {
+        async { Ok(()) }
     }
 
     /// The policy engine gets and evaluates device policy events when ready.
@@ -327,5 +351,56 @@ pub trait DevicePolicyManager {
         _source_capabilities: &source_capabilities::SourceCapabilities,
     ) -> impl Future<Output = Event> {
         async { core::future::pending().await }
+    }
+}
+
+/// DRP Dual Role Sink Port device implementations
+///
+/// Leave blank if the device is not a DRP.
+pub trait DrpDevicePolicyManager {
+    /// DRP Evaluate a swap request
+    ///
+    /// Note: Wait responses are not supported. The PE answers `Accept` (true) or `Reject` (false).
+    fn evaluate_swap_request(&mut self, _swap_request: SwapType) -> impl Future<Output = bool> {
+        async { false }
+    }
+
+    /// DRP Disable/Enable Fast Role Swap Receiver
+    ///
+    /// A DRP Sink is expected to detect when the CC line indicates a
+    /// `Fast Role Swap`. During regular `Power Role` swaps, this will
+    /// be called to disable the detection to avoid false positives.
+    ///
+    /// Note: CC detection is out of the crate's scope. This hook is how an
+    /// external Type-C layer arms/disarms its detector. The PE calls it when
+    /// entering a PR_Swap Accept state (Sec. 8.3.3.19.4.3).
+    fn set_fr_swap_detect(_enable: bool) -> impl Future<Output = ()> {
+        async {}
+    }
+
+    /// DRP Turn the Sink off.
+    ///
+    /// This will be requested during a Power Role Swap to Source.
+    fn disable(&mut self) -> impl Future<Output = ()> {
+        async {}
+    }
+
+    /// DRP Swap the CC pins to the `Source` configuration.
+    ///
+    /// This will be requested during a Power Role Swap to Source.
+    fn cc_source(&mut self) -> impl Future<Output = ()> {
+        async {}
+    }
+
+    /// DRP Turn on the Source. Return once `Vbus` is at `vSafe5V`.
+    ///
+    /// This will be requested during a Power Role Swap to Source.
+    fn source_on(&mut self) -> impl Future<Output = ()> {
+        async {}
+    }
+
+    /// DRP Swap data role.
+    fn swap_data_role(&mut self, _role: DataRole) -> impl Future<Output = ()> {
+        async {}
     }
 }

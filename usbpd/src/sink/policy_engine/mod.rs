@@ -1,15 +1,19 @@
 //! Policy engine for the implementation of a sink.
 use core::marker::PhantomData;
 
-use embassy_futures::select::{Either, Either3, select, select3};
+use embassy_futures::select::{Either3, select3};
 use usbpd_traits::Driver;
 
-use super::device_policy_manager::DevicePolicyManager;
+use super::device_policy_manager::{Info, SinkDpm};
+#[cfg(feature = "epr")]
+mod epr;
 use crate::counters::Counter;
+#[cfg(feature = "epr")]
 use crate::protocol_layer::message::data::epr_mode::{self, Action};
 use crate::protocol_layer::message::data::request::PowerSource;
 use crate::protocol_layer::message::data::source_capabilities::SourceCapabilities;
 use crate::protocol_layer::message::data::{Data, request};
+#[cfg(feature = "epr")]
 use crate::protocol_layer::message::extended::extended_control::ExtendedControlMessageType;
 use crate::protocol_layer::message::header::{
     ControlMessageType, DataMessageType, ExtendedMessageType, Header, MessageType, SpecificationRevision,
@@ -18,7 +22,14 @@ use crate::protocol_layer::message::{Payload, extended};
 use crate::protocol_layer::{ProtocolError, RxError, SinkProtocolLayer, TxError};
 use crate::sink::device_policy_manager::{Event, PartnerQuery, PpsStatusOutcome, QueryOutcome};
 use crate::timers::{Timer, TimerType};
-use crate::{DataRole, PowerRole, units};
+#[cfg(feature = "epr")]
+use crate::units;
+use crate::{DataRole, PolicyEngineResult, PowerRole, RunResult};
+
+#[cfg(feature = "sink-role-swap")]
+mod swaps;
+#[cfg(feature = "sink-role-swap")]
+use swaps::*;
 
 #[cfg(test)]
 mod tests;
@@ -29,7 +40,18 @@ enum Mode {
     /// The classic mode of PD operation where explicit contracts are negotiaged using SPR (A)PDOs.
     Spr,
     /// A Power Delivery mode of operation where maximum allowable voltage is 48V.
+    #[cfg(feature = "epr")]
     Epr,
+}
+
+impl Mode {
+    fn is_epr(self) -> bool {
+        match self {
+            Mode::Spr => false,
+            #[cfg(feature = "epr")]
+            Mode::Epr => true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -58,8 +80,7 @@ enum State {
     SendNotSupported(request::PowerSource),
     /// NAK a Structured VDM request: the reply's VDM Header (Table 7.2).
     SendVdmNak(request::PowerSource, u32),
-    /// PE_DRS_UFP_DFP_Reject_Swap or PE_VCS_Reject_VCONN_Swap: Reject a DR_Swap
-    /// (UFP-only Sink) or a VCONN_Swap (this Sink is not the VCONN Source in Ready).
+    /// Reject a data or VCONN swap, or a power role swap while in EPR mode.
     RejectSwap(request::PowerSource),
     /// PE_BIST_Test_Mode (section 9.2.26.4.2.1): only GoodCRC until Hard Reset.
     BistTestData,
@@ -86,11 +107,26 @@ enum State {
     GetSourceCap(Mode, request::PowerSource),
 
     // EPR states
+    #[cfg(feature = "epr")]
     EprModeEntry(request::PowerSource, units::Power),
-    EprWaitForCapabilities(request::PowerSource),
+    #[cfg(feature = "epr")]
+    EprWaitForCapabilities,
+    #[cfg(feature = "epr")]
     EprSendExit(request::PowerSource),
+    #[cfg(feature = "epr")]
     EprExitReceived(request::PowerSource),
+    #[cfg(feature = "epr")]
     EprKeepAlive(request::PowerSource),
+    /// 8.3.3.19 Dual-Role Port (DRP) States
+    #[cfg(feature = "sink-role-swap")]
+    DrpSwap(SwapState),
+    /// 8.3.3.20 Vconn Swap
+    #[cfg(feature = "sink-role-swap")]
+    VconnSwap(VcsState),
+    /// Custom state to signal exit out of sink to source from a power swap
+    #[cfg(feature = "sink-role-swap")]
+    PrSwapToSourceStartup,
+    ErrorRecovery,
 }
 
 // USB-IF SID, Structured VDM, initiator command Discover Identity (Table 6.33).
@@ -147,9 +183,9 @@ fn svdm_nak(raw: u32) -> Option<u32> {
 /// Implementation of the sink policy engine.
 /// See spec, [8.3.3.3]
 #[derive(Debug)]
-pub struct Sink<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> {
+pub struct Sink<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> {
     device_policy_manager: DPM,
-    protocol_layer: SinkProtocolLayer<DRIVER, TIMER>,
+    pub(crate) protocol_layer: SinkProtocolLayer<DRIVER, TIMER>,
     contract: Contract,
     hard_reset_counter: Counter,
     source_capabilities: Option<SourceCapabilities>,
@@ -161,6 +197,10 @@ pub struct Sink<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> {
     /// shall trigger a Hard Reset.
     get_source_cap_pending: bool,
     established_request: Option<request::PowerSource>,
+    #[cfg(feature = "sink-role-swap")]
+    dual_role: bool,
+    #[cfg(feature = "sink-role-swap")]
+    pub(crate) vconn_source: bool,
     wait_request: Option<request::PowerSource>,
     /// From a Soft Reset (sent or accepted) until the renegotiated Request ends
     /// (PS_RDY, Reject or Wait). A further Protocol Error then means the Soft
@@ -179,6 +219,8 @@ pub struct Sink<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> {
 pub enum Error {
     /// The port partner is unresponsive.
     PortPartnerUnresponsive,
+    /// Entered ErrorRecovery mode. This requests a disconnect.
+    ReconnectionRequired,
     /// A protocol error has occured.
     Protocol(ProtocolError),
 }
@@ -189,7 +231,7 @@ impl From<ProtocolError> for Error {
     }
 }
 
-impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER, DPM> {
+impl<DRIVER: Driver, TIMER: Timer, DPM: SinkDpm> Sink<DRIVER, TIMER, DPM> {
     /// Create a fresh protocol layer with initial state.
     fn new_protocol_layer(driver: DRIVER) -> SinkProtocolLayer<DRIVER, TIMER> {
         let header = Header::new_template(DataRole::Ufp, PowerRole::Sink, SpecificationRevision::R3_X);
@@ -209,12 +251,30 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
             source_capabilities: None,
             mode: Mode::Spr,
             get_source_cap_pending: false,
+            #[cfg(feature = "sink-role-swap")]
+            dual_role: false,
+            #[cfg(feature = "sink-role-swap")]
+            vconn_source: false,
             established_request: None,
             wait_request: None,
             recovering: false,
             partner_svdm_version: INITIAL_SVDM_VERSION,
             _timer: PhantomData,
         }
+    }
+
+    /// Create a sink that can swap to the source role.
+    #[cfg(feature = "sink-role-swap")]
+    pub fn new_dual_role(driver: DRIVER, device_policy_manager: DPM) -> Self {
+        Self {
+            dual_role: true,
+            ..Self::new(driver, device_policy_manager)
+        }
+    }
+
+    /// Consume the policy engine and return the inner PHY driver and DPM
+    pub fn deconstruct(self) -> (DRIVER, DPM) {
+        (self.protocol_layer.deconstruct(), self.device_policy_manager)
     }
 
     /// Set a new driver when re-attached.
@@ -224,11 +284,11 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
     }
 
     /// Run a single step in the policy engine state machine.
-    async fn run_step(&mut self) -> Result<(), Error> {
+    async fn run_step(&mut self) -> Result<PolicyEngineResult, Error> {
         let result = self.update_state().await;
         self.note_recovery();
         if result.is_ok() {
-            return Ok(());
+            return result;
         }
 
         if let Err(Error::Protocol(protocol_error)) = result {
@@ -245,7 +305,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                 let requested = *requested;
                 self.device_policy_manager.request_deferred(&requested).await;
                 self.state = State::Ready(established, false);
-                return Ok(());
+                return Ok(PolicyEngineResult::Continue);
             }
             // The same for an unsent Get_PPS_Status (PE_SNK_Get_PPS_Status).
             if let (State::GetPpsStatus(power_source), ProtocolError::TransmitDeferred) = (&self.state, &protocol_error)
@@ -253,7 +313,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                 let power_source = *power_source;
                 self.device_policy_manager.pps_status(PpsStatusOutcome::Deferred).await;
                 self.state = State::Ready(power_source, false);
-                return Ok(());
+                return Ok(PolicyEngineResult::Continue);
             }
             // A proven unsent Alert keeps its event bits; no automatic retry.
             if let (State::SendSinkAlert(power_source, ado), ProtocolError::TransmitDeferred) =
@@ -262,7 +322,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                 let (power_source, ado) = (*power_source, *ado);
                 self.device_policy_manager.sink_alert_not_sent(ado).await;
                 self.state = State::Ready(power_source, false);
-                return Ok(());
+                return Ok(PolicyEngineResult::Continue);
             }
             // The same for an unsent information request.
             if let (State::Query(power_source, query), ProtocolError::TransmitDeferred) = (&self.state, &protocol_error)
@@ -270,7 +330,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                 let (power_source, query) = (*power_source, *query);
                 self.device_policy_manager.query(query, QueryOutcome::Deferred).await;
                 self.state = State::Ready(power_source, false);
-                return Ok(());
+                return Ok(PolicyEngineResult::Continue);
             }
             // The same for an unsent Get_Source_Cap or EPR_Get_Source_Cap
             // (PE_SNK_Get_Source_Cap): no AMS started, so nothing is awaited.
@@ -280,28 +340,34 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                 let power_source = *power_source;
                 self.get_source_cap_pending = false;
                 self.state = State::Ready(power_source, false);
-                return Ok(());
+                return Ok(PolicyEngineResult::Continue);
             }
+            #[cfg(feature = "epr")]
             if let (State::EprModeEntry(power_source, _), ProtocolError::TransmitDeferred) =
                 (&self.state, &protocol_error)
             {
                 let power_source = *power_source;
                 self.device_policy_manager.epr_mode_entry_aborted(true).await;
                 self.state = State::Ready(power_source, false);
-                return Ok(());
+                return Ok(PolicyEngineResult::Continue);
             }
             // Section 8.3.3.1: a Discarded first Message is retried after the
             // incoming Message. Ready handles that Message, still in EPR Mode,
             // and restarts SinkEPRKeepAliveTimer; the DPM asks to exit again.
+            #[cfg(feature = "epr")]
             if let (
                 State::EprKeepAlive(power_source) | State::EprSendExit(power_source),
                 ProtocolError::TransmitDeferred,
             ) = (&self.state, &protocol_error)
             {
                 self.state = State::Ready(*power_source, false);
-                return Ok(());
+                return Ok(PolicyEngineResult::Continue);
             }
             let new_state = match (&self.mode, &self.state, protocol_error) {
+                // Fast role swap starts after the source has lost power; a protocol
+                // error cannot be recovered by resuming the original contract.
+                #[cfg(feature = "sink-role-swap")]
+                (_, State::DrpSwap(SwapState::FastPower(_)), _) => Some(State::ErrorRecovery),
                 // Handle when hard reset is signaled by the driver itself.
                 (_, _, ProtocolError::RxError(RxError::HardReset) | ProtocolError::TxError(TxError::HardReset)) => {
                     Some(State::TransitionToDefault)
@@ -314,6 +380,21 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                 // Handle when soft reset is signaled by the driver itself.
                 (_, _, ProtocolError::RxError(RxError::SoftReset)) => Some(State::SoftReset),
 
+                #[cfg(feature = "sink-role-swap")]
+                (_, State::DrpSwap(SwapState::Power(PowerRoleSwap::TransitionToOff | PowerRoleSwap::SourceOn)), _) => {
+                    Some(State::ErrorRecovery)
+                }
+                #[cfg(feature = "sink-role-swap")]
+                (
+                    _,
+                    State::DrpSwap(SwapState::Power(PowerRoleSwap::Send) | SwapState::Data(DataRoleSwap::Send))
+                    | State::VconnSwap(VcsState::SendSwap),
+                    ProtocolError::RxError(RxError::ReceiveTimeout) | ProtocolError::TransmitDeferred,
+                ) => Some(self.resume_contract()),
+                #[cfg(feature = "sink-role-swap")]
+                (_, State::VconnSwap(VcsState::WaitForVconn), ProtocolError::RxError(RxError::ReceiveTimeout)) => {
+                    Some(State::HardReset)
+                }
                 // Per spec 6.3.13: If the Soft_Reset Message fails, a Hard Reset shall be initiated.
                 // This handles the case where we're trying to send/receive a soft reset and it fails.
                 (_, State::SoftReset | State::SendSoftReset, ProtocolError::TransmitRetriesExceeded(_)) => {
@@ -335,10 +416,12 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                     Some(State::HardReset)
                 }
 
+                #[cfg(feature = "epr")]
                 (_, State::GiveSinkCap(Mode::Epr, _), ProtocolError::RxError(RxError::ReceiveTimeout)) => {
                     Some(State::SendSoftReset)
                 }
-                (_, State::EprWaitForCapabilities(_), _) => Some(State::HardReset),
+                #[cfg(feature = "epr")]
+                (_, State::EprWaitForCapabilities, _) => Some(State::HardReset),
 
                 // Per spec 8.3.3.3.3: SinkWaitCapTimer timeout triggers Hard Reset.
                 (_, State::WaitForCapabilities, ProtocolError::RxError(RxError::ReceiveTimeout)) => {
@@ -397,7 +480,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
             }
             self.note_recovery();
 
-            Ok(())
+            Ok(PolicyEngineResult::Continue)
         } else {
             error!("Unrecoverable result {:?} in sink state transition", result);
             result
@@ -415,10 +498,15 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
 
     /// Run the sink's state machine continuously.
     ///
-    /// The loop is only broken for unrecoverable errors, for example if the port partner is unresponsive.
-    pub async fn run(&mut self) -> Result<(), Error> {
+    /// Returns `RunResult::SwapToSource` after a successful power role swap,
+    /// or an error if the sink cannot continue.
+    pub async fn run(&mut self) -> Result<RunResult, Error> {
         loop {
-            self.run_step().await?;
+            let step_result = self.run_step().await?;
+
+            if let PolicyEngineResult::Exit(run_result) = step_result {
+                return Ok(run_result);
+            }
         }
     }
 
@@ -439,6 +527,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
 
         let capabilities = match message.payload {
             Some(Payload::Data(Data::SourceCapabilities(caps))) => caps,
+            #[cfg(feature = "epr")]
             Some(Payload::Extended(extended::Extended::EprSourceCapabilities(pdos))) => SourceCapabilities(pdos),
             _ => return Err(Error::Protocol(ProtocolError::UnexpectedMessage)),
         };
@@ -446,7 +535,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
         Ok(capabilities)
     }
 
-    async fn update_state(&mut self) -> Result<(), Error> {
+    async fn update_state(&mut self) -> Result<PolicyEngineResult, Error> {
         let new_state = match &self.state {
             State::Startup => {
                 self.contract = Default::default();
@@ -481,6 +570,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
             }
             State::SelectCapability(power_source) => {
                 // Section 6.4.10.2: even SPR PDOs require EPR_Request in EPR mode.
+                #[cfg(feature = "epr")]
                 if (self.mode == Mode::Epr) != matches!(power_source, PowerSource::EprRequest(_)) {
                     return Err(ProtocolError::UnexpectedMessage.into());
                 }
@@ -537,6 +627,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                     .receive_message_type(
                         &[MessageType::Control(ControlMessageType::PsRdy)],
                         match self.mode {
+                            #[cfg(feature = "epr")]
                             Mode::Epr => TimerType::PSTransitionEpr,
                             Mode::Spr => TimerType::PSTransitionSpr,
                         },
@@ -571,12 +662,15 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                         _ => core::future::pending().await,
                     }
                 };
+                #[cfg(feature = "epr")]
                 let epr_keep_alive_fut = async {
                     match self.mode {
                         Mode::Epr => TimerType::get_timer::<TIMER>(TimerType::SinkEPRKeepAlive).await,
                         Mode::Spr => core::future::pending().await,
                     }
                 };
+                #[cfg(not(feature = "epr"))]
+                let epr_keep_alive_fut = core::future::pending::<core::convert::Infallible>();
                 // Per spec 8.3.3.3.7: SinkRequestTimer runs concurrently when re-entering
                 // Ready after a Wait response. On timeout, transition to SelectCapability.
                 // Per spec 6.6.4.1: Ensures minimum tSinkRequest (100ms) delay before re-request.
@@ -603,7 +697,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                                 // Per USB PD Spec R3.2 Section 8.3.3.3.8:
                                 // In EPR Mode, if a Source_Capabilities Message is received that
                                 // has not been requested using a Get_Source_Cap Message, trigger Hard Reset.
-                                if self.mode == Mode::Epr && !self.get_source_cap_pending {
+                                if self.mode.is_epr() && !self.get_source_cap_pending {
                                     State::HardReset
                                 } else {
                                     self.get_source_cap_pending = false;
@@ -615,6 +709,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                                     }
                                 }
                             }
+                            #[cfg(feature = "epr")]
                             MessageType::Extended(ExtendedMessageType::EprSourceCapabilities) if DPM::EPR => {
                                 if let Some(Payload::Extended(extended::Extended::EprSourceCapabilities(pdos))) =
                                     message.payload
@@ -634,6 +729,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                                 }
                             }
                             // An SPR-only contract has no EPR Mode to exit; unsupported below.
+                            #[cfg(feature = "epr")]
                             MessageType::Data(DataMessageType::EprMode) if self.mode == Mode::Epr => {
                                 if matches!(message.payload, Some(Payload::Data(Data::EprMode(mode)))
                                     if mode.action() == Action::Exit)
@@ -692,6 +788,11 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                             },
                             // PE_SNK_Not_Supported_Received: inform the DPM, no response.
                             MessageType::Control(ControlMessageType::NotSupported) if pd3 => {
+                                if let Some(caps) = self.source_capabilities.as_ref() {
+                                    self.device_policy_manager
+                                        .inform(caps, Info::NotSupportedReceived)
+                                        .await;
+                                }
                                 State::Ready(*power_source, *after_wait)
                             }
                             // Section 7.25: Get_Revision responder support is Required.
@@ -724,16 +825,31 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                             MessageType::Control(ControlMessageType::GetSinkCap) => {
                                 State::GiveSinkCap(Mode::Spr, *power_source)
                             }
-                            // Section 7.12.1: the recipient of DR_Swap Shall answer Accept,
-                            // Wait or Reject (PD2 V1.3 section 6.3.9 likewise). This Sink does
-                            // not change Data Role and enters no SOP Modal Operation.
+                            // PD 3.2 v1.2 §7.30.5: exit EPR before a power role swap.
+                            #[cfg(feature = "epr")]
+                            MessageType::Control(ControlMessageType::PrSwap) if self.mode == Mode::Epr => {
+                                State::RejectSwap(*power_source)
+                            }
+                            #[cfg(feature = "sink-role-swap")]
+                            MessageType::Control(ControlMessageType::PrSwap) if self.dual_role => {
+                                State::DrpSwap(SwapState::Power(PowerRoleSwap::Evaluate))
+                            }
+                            #[cfg(feature = "sink-role-swap")]
+                            MessageType::Control(ControlMessageType::DrSwap) if self.dual_role => {
+                                State::DrpSwap(SwapState::Data(DataRoleSwap::Evaluate))
+                            }
+                            // UFP-only sinks must answer DR_Swap with Reject, including on PD2.
                             MessageType::Control(ControlMessageType::DrSwap) => State::RejectSwap(*power_source),
-                            // Section 7.13: a recipient that is not presently the VCONN
-                            // Source answers Reject (PD2 V1.3 section 6.3.11 likewise).
-                            // Cable inspection switches VCONN off before Ready resumes.
-                            // FIXME: a Sink that stays VCONN Source Shall Not Reject; it
-                            // needs the Accept path.
+                            #[cfg(not(feature = "sink-role-swap"))]
                             MessageType::Control(ControlMessageType::VconnSwap) => State::RejectSwap(*power_source),
+                            #[cfg(feature = "sink-role-swap")]
+                            MessageType::Control(ControlMessageType::VconnSwap) => {
+                                if self.vconn_source || self.device_policy_manager.evaluate_vconn_swap_request().await {
+                                    State::VconnSwap(VcsState::AcceptSwap)
+                                } else {
+                                    State::RejectSwap(*power_source)
+                                }
+                            }
                             // Table 7.1: a Recognized, Supported but Unexpected Message in
                             // PE_SNK_Ready is a Protocol Error answered with Soft_Reset.
                             MessageType::Control(
@@ -743,6 +859,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                                 | ControlMessageType::Wait,
                             ) => State::SendSoftReset,
                             // Per spec 8.3.3.3.7: EPR_Get_Sink_Cap → GiveSinkCap (send EPR_Sink_Capabilities)
+                            #[cfg(feature = "epr")]
                             MessageType::Extended(ExtendedMessageType::ExtendedControl) if DPM::EPR => {
                                 if let Some(Payload::Extended(extended::Extended::ExtendedControl(ctrl))) =
                                     &message.payload
@@ -762,13 +879,17 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                     // Event from device policy manager.
                     Either3::Second(event) => match event {
                         Event::RequestSprSourceCapabilities => State::GetSourceCap(Mode::Spr, *power_source),
+                        #[cfg(feature = "epr")]
                         Event::RequestEprSourceCapabilities => State::GetSourceCap(Mode::Epr, *power_source),
+                        #[cfg(feature = "epr")]
                         Event::EnterEprMode(pdp) if DPM::EPR && self.mode == Mode::Spr => {
                             State::EprModeEntry(*power_source, pdp)
                         }
+                        #[cfg(feature = "epr")]
                         Event::ExitEprMode if self.mode == Mode::Epr && power_source.object_position() <= 7 => {
                             State::EprSendExit(*power_source)
                         }
+                        #[cfg(feature = "epr")]
                         Event::EnterEprMode(_) | Event::ExitEprMode => State::Ready(*power_source, false),
                         Event::RequestPower(power_source) => State::SelectCapability(power_source),
                         Event::DiscoverCable => State::DiscoverCable(*power_source),
@@ -814,6 +935,26 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                                 State::Ready(*power_source, false)
                             }
                         }
+                        #[cfg(feature = "sink-role-swap")]
+                        Event::RequestVconnSwap => State::VconnSwap(VcsState::SendSwap),
+                        #[cfg(feature = "sink-role-swap")]
+                        Event::FastPowerRoleSwap if self.dual_role => {
+                            State::DrpSwap(SwapState::FastPower(FastPowerRoleSwap::Send))
+                        }
+                        Event::FastPowerRoleSwap => State::ErrorRecovery,
+                        #[cfg(feature = "sink-role-swap")]
+                        Event::RequestPowerRoleSwap if self.dual_role && self.mode == Mode::Spr => {
+                            State::DrpSwap(SwapState::Power(PowerRoleSwap::Send))
+                        }
+                        #[cfg(feature = "sink-role-swap")]
+                        Event::RequestDataRoleSwap if self.dual_role => {
+                            State::DrpSwap(SwapState::Data(DataRoleSwap::Send))
+                        }
+                        #[cfg(not(feature = "sink-role-swap"))]
+                        Event::RequestVconnSwap => State::Ready(*power_source, *after_wait),
+                        Event::RequestDataRoleSwap | Event::RequestPowerRoleSwap => {
+                            State::Ready(*power_source, *after_wait)
+                        }
                         Event::None => State::Ready(*power_source, false),
                     },
                     // Timer timeout handling
@@ -821,7 +962,10 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                         // PPS periodic timeout -> select capability again as keep-alive.
                         Either3::First(_) => State::SelectCapability(*power_source),
                         // EPR keep-alive timeout
+                        #[cfg(feature = "epr")]
                         Either3::Second(_) => State::EprKeepAlive(*power_source),
+                        #[cfg(not(feature = "epr"))]
+                        Either3::Second(never) => match never {},
                         // SinkRequest timeout -> re-request power after Wait response
                         Either3::Third(_) => State::SelectCapability(self.wait_request.take().expect("Wait retry")),
                     },
@@ -1149,6 +1293,12 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                 // Reset protocol layer (per spec 6.8.3: "Protocol Layers shall be reset as for Soft Reset")
                 self.protocol_layer.reset();
 
+                self.protocol_layer.set_header_data_role(DataRole::Ufp);
+                self.protocol_layer.set_header_power_role(PowerRole::Sink);
+                #[cfg(feature = "sink-role-swap")]
+                {
+                    self.vconn_source = false;
+                }
                 // Reset EPR mode (per spec 6.8.3.2: "Hard Reset shall cause EPR Mode to be exited")
                 self.mode = Mode::Spr;
 
@@ -1172,6 +1322,7 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                     Mode::Spr => {
                         self.protocol_layer.transmit_sink_capabilities(sink_caps).await?;
                     }
+                    #[cfg(feature = "epr")]
                     Mode::Epr => {
                         self.protocol_layer
                             .transmit_epr_sink_capabilities(self.device_policy_manager.epr_sink_capabilities())
@@ -1187,33 +1338,28 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                 // - Start SenderResponseTimer
                 // - On timeout or mode mismatch → Ready
                 // - On matching capabilities received → EvaluateCapabilities
-                //
-                // Set flag before sending to track that we requested source capabilities.
-                // Per spec 8.3.3.3.8, in EPR mode, receiving an unrequested
-                // Source_Capabilities message triggers a Hard Reset.
-                self.get_source_cap_pending = true;
-
                 match requested_mode {
                     Mode::Spr => {
                         self.protocol_layer
                             .transmit_control_message(ControlMessageType::GetSourceCap)
                             .await?;
                     }
+                    #[cfg(feature = "epr")]
                     Mode::Epr => {
-                        self.protocol_layer
-                            .transmit_extended_control_message(
-                                crate::protocol_layer::message::extended::extended_control::ExtendedControlMessageType::EprGetSourceCap,
-                            )
-                            .await?;
+                        self.protocol_layer.transmit_epr_source_cap_request().await?;
                     }
                 };
 
+                // A failed transmission must not authorize an unsolicited SPR
+                // advertisement in EPR mode (PD 3.2 Sec. 8.3.3.3.8).
+                self.get_source_cap_pending = true;
                 // Per spec 8.3.3.3.12: Use SenderResponseTimer (not SinkWaitCap)
                 let result = self
                     .protocol_layer
                     .receive_message_type(
                         &[
                             MessageType::Data(DataMessageType::SourceCapabilities),
+                            #[cfg(feature = "epr")]
                             MessageType::Extended(ExtendedMessageType::EprSourceCapabilities),
                         ],
                         TimerType::SenderResponse,
@@ -1226,10 +1372,12 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                 let message = match result {
                     Ok(msg) => msg,
                     Err(ProtocolError::RxError(RxError::ReceiveTimeout)) => {
-                        // Inform DPM of timeout (no capabilities received)
+                        if let Some(caps) = self.source_capabilities.as_ref() {
+                            self.device_policy_manager.inform(caps, Info::GetSourceCapTimeout).await;
+                        }
                         warn!("Get_Source_Cap timeout, returning to Ready");
                         self.state = State::Ready(*power_source, false);
-                        return Ok(());
+                        return Ok(PolicyEngineResult::Continue);
                     }
                     Err(e) => return Err(e.into()),
                 };
@@ -1242,27 +1390,32 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                     message.header.message_type(),
                     MessageType::Data(DataMessageType::SourceCapabilities)
                 );
+                #[cfg(feature = "epr")]
                 let received_epr = matches!(
                     message.header.message_type(),
                     MessageType::Extended(ExtendedMessageType::EprSourceCapabilities)
                 );
 
+                #[cfg(feature = "epr")]
                 let mode_matches = (*requested_mode == Mode::Spr && self.mode == Mode::Spr && received_spr)
                     || (*requested_mode == Mode::Epr && self.mode == Mode::Epr && received_epr);
+                #[cfg(not(feature = "epr"))]
+                let mode_matches = *requested_mode == Mode::Spr && self.mode == Mode::Spr && received_spr;
 
                 // Extract capabilities from the message
                 let capabilities = match message.payload {
                     Some(Payload::Data(Data::SourceCapabilities(caps))) => caps,
+                    #[cfg(feature = "epr")]
                     Some(Payload::Extended(extended::Extended::EprSourceCapabilities(pdos))) => {
                         SourceCapabilities(pdos)
                     }
                     _ => {
                         self.state = State::SendNotSupported(*power_source);
-                        return Ok(());
+                        return Ok(PolicyEngineResult::Continue);
                     }
                 };
 
-                self.device_policy_manager.inform(&capabilities).await;
+                self.device_policy_manager.inform(&capabilities, Info::None).await;
 
                 if mode_matches {
                     State::EvaluateCapabilities(capabilities)
@@ -1270,72 +1423,10 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                     State::Ready(*power_source, false)
                 }
             }
-            State::EprModeEntry(power_source, operational_pdp) => {
-                // Request entry into EPR mode.
-                // Per spec 8.3.3.26.2.1 (PE_SNK_Send_EPR_Mode_Entry), sink sends EPR_Mode (Enter)
-                // and starts SenderResponseTimer and SinkEPREnterTimer.
-                //
-                // Per spec 6.4.10, the Data field shall be set to the EPR Sink Operational PDP.
-                //
-                let pdp_watts = (operational_pdp.value / units::MICROWATTS_PER_WATT) as u8;
-                self.protocol_layer.transmit_epr_mode(Action::Enter, pdp_watts).await?;
-
-                // Section 6.6.21.1: one continuous timer, anchored at Enter's
-                // GoodCRC, spans both Ack and Succeeded.
-                let exchange = async {
-                    let ack = self
-                        .protocol_layer
-                        .receive_message_type(
-                            &[MessageType::Data(DataMessageType::EprMode)],
-                            TimerType::SenderResponse,
-                        )
-                        .await?;
-                    let Some(Payload::Data(Data::EprMode(ack))) = ack.payload else {
-                        return Err(ProtocolError::UnexpectedMessage);
-                    };
-                    if ack.action() != Action::EnterAcknowledged {
-                        return if ack.action() == Action::EnterFailed {
-                            Ok(ack)
-                        } else {
-                            Err(ProtocolError::UnexpectedMessage)
-                        };
-                    }
-                    let succeeded = self
-                        .protocol_layer
-                        .receive_message_type(&[MessageType::Data(DataMessageType::EprMode)], TimerType::SinkEPREnter)
-                        .await?;
-                    match succeeded.payload {
-                        Some(Payload::Data(Data::EprMode(mode))) => Ok(mode),
-                        _ => Err(ProtocolError::UnexpectedMessage),
-                    }
-                };
-                match select(TimerType::get_timer::<TIMER>(TimerType::SinkEPREnter), exchange).await {
-                    Either::Second(Ok(mode)) if mode.action() == Action::EnterSucceeded => {
-                        self.mode = Mode::Epr;
-                        self.device_policy_manager.epr_mode_changed(true).await;
-                        State::EprWaitForCapabilities(*power_source)
-                    }
-                    Either::Second(Ok(mode)) if mode.action() == Action::EnterFailed => {
-                        self.device_policy_manager
-                            .epr_mode_entry_failed(epr_mode::DataEnterFailed::from(mode.data()))
-                            .await;
-                        State::SendSoftReset
-                    }
-                    Either::Second(Err(error))
-                        if !matches!(
-                            error,
-                            ProtocolError::UnexpectedMessage | ProtocolError::RxError(RxError::ReceiveTimeout)
-                        ) =>
-                    {
-                        return Err(error.into());
-                    }
-                    _ => {
-                        self.device_policy_manager.epr_mode_entry_aborted(false).await;
-                        State::SendSoftReset
-                    }
-                }
-            }
-            State::EprWaitForCapabilities(_power_source) => {
+            #[cfg(feature = "epr")]
+            State::EprModeEntry(_, operational_pdp) => self.enter_epr(*operational_pdp).await?,
+            #[cfg(feature = "epr")]
+            State::EprWaitForCapabilities => {
                 // After successful EPR mode entry, source automatically sends EPR_Source_Capabilities.
                 // This may be a chunked extended message that requires assembly.
                 // Wait for the capabilities and evaluate them.
@@ -1362,47 +1453,29 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                     }
                 }
             }
+            #[cfg(feature = "epr")]
             State::EprSendExit(_) => {
-                // Inform partner we are exiting EPR.
                 self.protocol_layer.transmit_epr_mode(Action::Exit, 0).await?;
                 self.mode = Mode::Spr;
                 self.device_policy_manager.epr_mode_changed(false).await;
                 State::WaitForCapabilities
             }
+            #[cfg(feature = "epr")]
             State::EprExitReceived(power_source) => {
-                // Per USB PD Spec R3.2 Section 8.3.3.26.4.2 (PE_SNK_EPR_Mode_Exit_Received):
-                // - If in an Explicit Contract with an SPR (A)PDO → WaitForCapabilities
-                // - If NOT in an Explicit Contract with an SPR (A)PDO → HardReset
-                //
-                // SPR PDOs are in object positions 1-7, EPR PDOs are in positions 8+.
-                // In EPR mode, requests use EprRequest which contains the RDO with object position.
                 self.mode = Mode::Spr;
-
-                let is_epr_pdo_contract = match power_source {
-                    PowerSource::EprRequest(epr) => {
-                        // Extract object position from RDO (bits 28-31)
-                        epr.object_position() >= 8
-                    }
-                    // Non-EprRequest variants are only used in SPR mode, so always SPR PDOs
-                    _ => false,
-                };
-
-                if is_epr_pdo_contract {
+                // PE_SNK_EPR_Mode_Exit_Received: only positions 1–7 are SPR contracts.
+                if power_source.object_position() >= 8 {
                     State::HardReset
                 } else {
                     self.device_policy_manager.epr_mode_changed(false).await;
                     State::WaitForCapabilities
                 }
             }
+            #[cfg(feature = "epr")]
             State::EprKeepAlive(power_source) => {
-                // Per spec 8.3.3.3.11 (PE_SNK_EPR_Keep_Alive):
-                // - Entry: Send EPR_KeepAlive message, start SenderResponseTimer
-                // - On EPR_KeepAlive_Ack: transition to Ready (which restarts SinkEPRKeepAliveTimer)
-                // - On timeout: transition to HardReset
+                // PE_SNK_EPR_Keep_Alive: only a valid Ack restarts the KeepAlive timer.
                 self.protocol_layer
-                    .transmit_extended_control_message(
-                        crate::protocol_layer::message::extended::extended_control::ExtendedControlMessageType::EprKeepAlive,
-                    )
+                    .transmit_extended_control_message(ExtendedControlMessageType::EprKeepAlive)
                     .await?;
                 match self
                     .protocol_layer
@@ -1412,28 +1485,45 @@ impl<DRIVER: Driver, TIMER: Timer, DPM: DevicePolicyManager> Sink<DRIVER, TIMER,
                     )
                     .await
                 {
-                    Ok(message) => {
-                        if let Some(Payload::Extended(extended::Extended::ExtendedControl(control))) = message.payload {
-                            if control.try_message_type()
-                                == Ok(crate::protocol_layer::message::extended::extended_control::ExtendedControlMessageType::EprKeepAliveAck)
-                            {
-                                self.mode = Mode::Epr;
-                                State::Ready(*power_source, false)
-                            } else {
-                                State::SendSoftReset
-                            }
-                        } else {
-                            State::SendSoftReset
+                    Ok(message) => match message.payload {
+                        Some(Payload::Extended(extended::Extended::ExtendedControl(control)))
+                            if control.try_message_type() == Ok(ExtendedControlMessageType::EprKeepAliveAck) =>
+                        {
+                            State::Ready(*power_source, false)
                         }
-                    }
+                        _ => State::SendSoftReset,
+                    },
                     Err(ProtocolError::RxError(RxError::HardReset)) => State::TransitionToDefault,
                     Err(_) => State::HardReset,
                 }
+            }
+            // PD 3.2 Sec. 8.3.3.19 Dual-Role Port States
+            #[cfg(feature = "sink-role-swap")]
+            State::DrpSwap(swap_state) => match swap_state {
+                SwapState::Data(dr) => self.execute_data_role_swap_state(*dr).await?,
+                SwapState::Power(pr) => self.execute_power_role_swap_state(*pr).await?,
+                SwapState::FastPower(fr) => self.execute_fast_power_role_swap_state(*fr).await?,
+            },
+
+            // PD 3.2 Sec. 8.3.3.20 Sink Vconn Swap
+            #[cfg(feature = "sink-role-swap")]
+            State::VconnSwap(vcs_state) => self.execute_vconn_swap_state(*vcs_state).await?,
+
+            // Custom State - Exit sink running and signal to program to begin Source
+            #[cfg(feature = "sink-role-swap")]
+            State::PrSwapToSourceStartup => {
+                return Ok(PolicyEngineResult::Exit(RunResult::SwapToSource));
+            }
+
+            // PD 3.2 Sec. 8.3.3.28.1
+            State::ErrorRecovery => {
+                error!("Entered Error Recovery state! Reconnection required.");
+                Err(Error::ReconnectionRequired)?
             }
         };
 
         self.state = new_state;
 
-        Ok(())
+        Ok(PolicyEngineResult::Continue)
     }
 }
