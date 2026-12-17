@@ -1,6 +1,6 @@
 [package]
 name = "usbpd"
-version = "2.0.0"
+version = "3.1.0"
 description = "USB-PD library for `[no_std]`."
 documentation = "https://docs.rs/usbpd"
 readme = "README.md"
@@ -11,25 +11,27 @@ rust-version.workspace = true
 repository.workspace = true
 license.workspace = true
 
+[dependencies]
+usbpd-traits.workspace = true
+proc-bitfield.workspace = true
+byteorder.workspace = true
+heapless.workspace = true
+uom = { workspace = true, features = ["si", "u32"] }
+embassy-futures.workspace = true
+
+thiserror = { workspace = true }
+defmt = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros"] }
+
 [features]
-default = []
+default = ["epr", "sink-role-swap"]
+sink-role-swap = []
 
 log = ["dep:log"]
 defmt = ["dep:defmt", "heapless/defmt"]
 serde = ["dep:serde", "heapless/serde"]
-
-[dependencies]
-byteorder.workspace = true
-defmt = { workspace = true, optional = true }
-embassy-futures.workspace = true
-heapless.workspace = true
-log = { workspace = true, optional = true }
-proc-bitfield.workspace = true
-serde = { workspace = true, features = ["derive"], optional = true }
-
-thiserror = { workspace = true }
-uom = { workspace = true, features = ["si", "u32"] }
-usbpd-traits.workspace = true
-
-[dev-dependencies]
-tokio = { workspace = true, features = ["rt", "macros"] }
+epr = []

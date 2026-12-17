@@ -15,6 +15,7 @@ fn truncated_headers_return_length_errors() {
     }
 }
 
+#[cfg(feature = "epr")]
 #[test]
 fn invalid_epr_capability_lists_are_never_partially_decoded() {
     // Partial PDO, one past the PD limit, and one past the Vec capacity.
@@ -26,6 +27,7 @@ fn invalid_epr_capability_lists_are_never_partially_decoded() {
     }
 }
 
+#[cfg(feature = "epr")]
 #[tokio::test]
 async fn orphan_epr_continuation_is_not_a_complete_message() {
     let mut protocol = protocol();
@@ -37,6 +39,38 @@ async fn orphan_epr_continuation_is_not_a_complete_message() {
         protocol.receive_message().await,
         Err(ProtocolError::RxError(RxError::UnsupportedMessage))
     ));
+}
+
+#[cfg(feature = "epr")]
+#[tokio::test]
+async fn epr_sink_capabilities_handoff_preserves_all_eleven_objects() {
+    use message::data::sink_capabilities::{FixedSupply, SinkCapabilities, SinkPowerDataObject};
+
+    let mut protocol = protocol();
+    let mut capabilities = SinkCapabilities::new_vsafe5v_only(10);
+    for voltage in [120, 140, 180, 240, 300, 400, 560, 640, 720, 960] {
+        capabilities
+            .0
+            .push(SinkPowerDataObject::FixedSupply(FixedSupply::new(voltage, 10)))
+            .unwrap();
+    }
+    let mut expected = [0; 44];
+    std::assert_eq!(capabilities.to_bytes(&mut expected), expected.len());
+
+    protocol.driver.inject_received_data(&[0xa1, 0x01]); // GoodCRC for chunk 0
+    protocol.driver.inject_received_data(&[0xb2, 0x91, 0, 0x8c, 0, 0]); // Request chunk 1
+    protocol.driver.inject_received_data(&[0xa1, 0x03]); // GoodCRC for chunk 1
+    protocol.transmit_epr_sink_capabilities(capabilities).await.unwrap();
+
+    let first = protocol.driver.probe_transmitted_data();
+    let ack = protocol.driver.probe_transmitted_data();
+    let last = protocol.driver.probe_transmitted_data();
+    std::assert_eq!(&first[..4], &[0x92, 0xf0, 44, 0x80]);
+    std::assert_eq!(&first[4..], &expected[..26]);
+    std::assert_eq!(&ack[..], &[0x81, 0]);
+    std::assert_eq!(&last[..4], &[0x92, 0xd2, 44, 0x88]);
+    std::assert_eq!(&last[4..], &expected[26..]);
+    std::assert_eq!(protocol.counters.tx_message.value(), 2);
 }
 
 fn protocol() -> ProtocolLayer<DummyDriver<MAX_DATA_MESSAGE_SIZE>, DummyTimer> {
@@ -89,7 +123,7 @@ async fn layer_resets_clear_receive_and_chunk_state() {
         protocol.extended_rx_buffer.extend_from_slice(&[1, 2]).unwrap();
         protocol.extended_rx_expected = Some((ExtendedMessageType::Status, 40, 1));
         protocol.revision_locked = true;
-        protocol.pending_rx.push_back(Message::new(*protocol.header())).unwrap();
+        protocol.pending_rx.push(Message::new(*protocol.header()));
         if hard {
             protocol.hard_reset().await.unwrap();
         } else {
@@ -100,7 +134,7 @@ async fn layer_resets_clear_receive_and_chunk_state() {
         std::assert_eq!(protocol.counters.retry.value(), 0);
         std::assert!(protocol.extended_rx_buffer.is_empty());
         std::assert!(protocol.extended_rx_expected.is_none());
-        std::assert!(protocol.pending_rx.is_empty());
+        std::assert!(protocol.pending_rx.queue.is_empty());
         std::assert_eq!(protocol.revision_locked, !hard);
     }
 }
@@ -148,6 +182,7 @@ async fn software_retry_exhaustion_advances_message_id() {
     }
 }
 
+#[cfg(feature = "epr")]
 #[test]
 fn avs_alignment_validation_uses_the_requested_pdo() {
     use message::data::source_capabilities::{Augmented, EprAdjustableVoltageSupply, FixedSupply, PowerDataObject};

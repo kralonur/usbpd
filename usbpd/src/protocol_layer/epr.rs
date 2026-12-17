@@ -1,15 +1,61 @@
-//! Extended Power Range mode and capability exchanges.
+//! EPR protocol layer extensions.
+//!
+//! Transmission and reception of EPR messages, per PD 3.2 Sec. 6.5.15 and 6.4.9.
+//! Implemented as `impl` blocks on the protocol layer types to keep the shared
+//! files free of EPR logic.
 
-use super::*;
-use crate::protocol_layer::message::data::epr_mode::EprModeDataObject;
+use embassy_futures::select::{Either, select};
+use usbpd_traits::Driver;
+
+use super::message::data::request::EprRequestDataObject;
+use super::message::data::sink_capabilities::SinkCapabilities;
+use super::message::data::source_capabilities::{Augmented, PowerDataObject, SourceCapabilities};
+use super::message::data::{Data, epr_mode};
+use super::message::extended::extended_control::ExtendedControlMessageType;
+use super::message::header::{DataMessageType, ExtendedMessageType, Header, MessageType};
+use super::message::{Message, Payload, extended};
+use super::{
+    CHUNK_DATA_SIZE, EPR_CAPABILITIES_OBJECTS, EXT_HEADER_SIZE, MSG_HEADER_SIZE, ProtocolError, ProtocolLayer, RxError,
+    SourceProtocolLayer, TxError,
+};
+use crate::PowerRole;
+use crate::timers::{Timer, TimerType};
 
 impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
-    /// Transmit an EPR mode data message.
-    pub async fn transmit_epr_mode(
+    /// Request EPR source capabilities (EPR_Get_SourceCap extended control message).
+    pub async fn transmit_epr_source_cap_request(&mut self) -> Result<(), ProtocolError> {
+        self.transmit_extended_control_message(ExtendedControlMessageType::EprGetSourceCap)
+            .await
+    }
+
+    /// Transmit the device's EPR Source Capabilities
+    ///
+    /// Could be sent from a Source or Dual Role Device. Also accessible on
+    /// [`SourceProtocolLayer`] via deref.
+    pub async fn transmit_epr_source_capabilities(
         &mut self,
-        action: message::data::epr_mode::Action,
-        data: u8,
+        source_capabilities: &SourceCapabilities,
     ) -> Result<(), ProtocolError> {
+        debug_assert!(matches!(self.default_header.port_power_role(), PowerRole::Source));
+
+        let pdos: heapless::Vec<_, 16> = source_capabilities.0.iter().cloned().collect();
+        let extended_payload = extended::Extended::EprSourceCapabilities(pdos);
+
+        let header = Header::new_extended(
+            self.default_header,
+            self.counters.tx_message,
+            ExtendedMessageType::EprSourceCapabilities,
+            0, // num_objects is 0 for extended messages
+        );
+
+        let mut message = Message::new(header);
+        message.payload = Some(Payload::Extended(extended_payload));
+
+        self.transmit(message).await
+    }
+
+    /// Transmit an EPR mode data message.
+    pub async fn transmit_epr_mode(&mut self, action: epr_mode::Action, data: u8) -> Result<(), ProtocolError> {
         let header = Header::new_data(
             self.default_header,
             self.counters.tx_message,
@@ -17,18 +63,20 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             1,
         );
 
-        let mdo = EprModeDataObject::default().with_action(action).with_data(data);
+        let mdo = epr_mode::EprModeDataObject::default()
+            .with_action(action)
+            .with_data(data);
 
         self.transmit(Message::new_with_data(header, Data::EprMode(mdo))).await
     }
 
     /// Transmit EPR sink capabilities in response to EPR_Get_Sink_Cap.
     ///
-    /// Per USB PD Spec R3.2 Section 8.3.3.3.10, sinks respond to EPR_Get_Sink_Cap
+    /// Per PD 3.2 Sec. 8.3.3.3.10, sinks respond to EPR_Get_Sink_Cap
     /// messages with an EPR_Sink_Capabilities message.
     pub async fn transmit_epr_sink_capabilities(
         &mut self,
-        capabilities: message::data::sink_capabilities::SinkCapabilities,
+        capabilities: SinkCapabilities,
     ) -> Result<(), ProtocolError> {
         let mut block = [0; EPR_CAPABILITIES_OBJECTS * core::mem::size_of::<u32>()];
         let size = capabilities.to_bytes(&mut block);
@@ -46,7 +94,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
                 ExtendedMessageType::EprSinkCapabilities,
                 objects as u8,
             );
-            let extended = message::extended::ExtendedHeader::new(size as u16)
+            let extended = extended::ExtendedHeader::new(size as u16)
                 .with_chunked(true)
                 .with_chunk_number(chunk as u8);
             let mut bytes = [0; MSG_HEADER_SIZE + EXT_HEADER_SIZE + CHUNK_DATA_SIZE];
@@ -66,11 +114,7 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
         let receive = async {
             loop {
                 let mut bytes = [0; MSG_HEADER_SIZE + EXT_HEADER_SIZE + CHUNK_DATA_SIZE];
-                let len = self.driver.receive(&mut bytes).await.map_err(|error| match error {
-                    DriverRxError::HardReset => RxError::HardReset,
-                    DriverRxError::Discarded => RxError::UnsupportedMessage,
-                })?;
-                let frame = bytes.get(..len).ok_or(RxError::UnsupportedMessage)?;
+                let frame = self.receive_frame(&mut bytes).await?;
                 let (header, extended, _) = Message::parse_extended_chunk(frame).map_err(RxError::from)?;
                 if header.message_type() != MessageType::Extended(ExtendedMessageType::EprSinkCapabilities)
                     || !extended.chunked()
@@ -92,31 +136,6 @@ impl<DRIVER: Driver, TIMER: Timer> ProtocolLayer<DRIVER, TIMER> {
             Either::Second(result) => result,
         }
     }
-
-    /// Transmit the device's EPR Source Capabilities
-    ///
-    /// Could be sent from a Source or Dual Role Device
-    pub async fn transmit_epr_source_capabilities(
-        &mut self,
-        source_capabilities: &SourceCapabilities,
-    ) -> Result<(), ProtocolError> {
-        debug_assert!(matches!(self.default_header.port_power_role(), PowerRole::Source));
-
-        let pdos: heapless::Vec<_, 16> = source_capabilities.0.iter().cloned().collect();
-        let extended_payload = message::extended::Extended::EprSourceCapabilities(pdos);
-
-        let header = Header::new_extended(
-            self.default_header,
-            self.counters.tx_message,
-            ExtendedMessageType::EprSourceCapabilities,
-            0, // num_objects is 0 for extended messages
-        );
-
-        let mut message = Message::new(header);
-        message.payload = Some(Payload::Extended(extended_payload));
-
-        self.transmit(message).await
-    }
 }
 
 impl<DRIVER: Driver, TIMER: Timer> SourceProtocolLayer<DRIVER, TIMER> {
@@ -126,9 +145,33 @@ impl<DRIVER: Driver, TIMER: Timer> SourceProtocolLayer<DRIVER, TIMER> {
         debug_assert!(matches!(self.default_header.port_power_role(), PowerRole::Source));
 
         self.receive_message_type(
-            &[MessageType::Data(message::header::DataMessageType::EprRequest)],
+            &[MessageType::Data(DataMessageType::EprRequest)],
             TimerType::SenderResponse,
         )
         .await
     }
+}
+
+/// Validate an outgoing EPR request.
+///
+/// Checks the raw RDO for spec compliance:
+/// - unchunked extended messages bit must not be set,
+/// - for an AVS RDO (requested PDO is an EPR AVS APDO, per PD 3.2 Tab. 6.26), the voltage
+///   LSB two bits must be zero.
+pub(super) fn validate_epr_request(epr: &EprRequestDataObject) -> Result<(), TxError> {
+    let rdo_bits = epr.rdo;
+    let unchunked = (rdo_bits >> 23) & 1 == 1;
+    if unchunked {
+        return Err(TxError::UnchunkedExtendedMessagesNotSupported);
+    }
+
+    // The requested PDO identifies the RDO format. Only an AVS RDO carries an output voltage at bits 9..20.
+    if matches!(epr.pdo, PowerDataObject::Augmented(Augmented::Epr(_))) {
+        let voltage = (rdo_bits >> 9) & 0xFFF;
+        if (voltage as u16) & 0x3 != 0 {
+            return Err(TxError::AvsVoltageAlignmentInvalid);
+        }
+    }
+
+    Ok(())
 }

@@ -1,7 +1,7 @@
 //! Definitions of sink capabilities data message content.
 //!
 //! Sink capabilities are sent in response to Get_Sink_Cap messages.
-//! Per USB PD Spec R3.2 Section 6.4.1.6, the Sink_Capabilities message
+//! Per PD 3.2 Sec. 6.4.1.6, the Sink_Capabilities message
 //! contains Power Data Objects describing what power levels the sink can operate at.
 use heapless::Vec;
 use proc_bitfield::bitfield;
@@ -12,7 +12,7 @@ use crate::_250milliwatts_mod::_250milliwatts;
 use crate::units::{ElectricCurrent, ElectricPotential, Power};
 
 /// Fast Role Swap required USB Type-C current.
-/// Per USB PD Spec R3.2 Table 6.17.
+/// Per PD 3.2 Tab. 6.17.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum FastRoleSwapCurrent {
@@ -21,9 +21,9 @@ pub enum FastRoleSwapCurrent {
     NotSupported = 0b00,
     /// Default USB Power
     DefaultUsbPower = 0b01,
-    /// 1.5A @ 5V
+    /// 1.5 A @ 5 V
     Current1_5A = 0b10,
-    /// 3.0A @ 5V
+    /// 3.0 A @ 5 V
     Current3_0A = 0b11,
 }
 
@@ -42,7 +42,7 @@ impl From<u8> for FastRoleSwapCurrent {
 bitfield! {
     /// A Sink Fixed Supply PDO.
     ///
-    /// Per USB PD Spec R3.2 Table 6.17 (Fixed Supply PDO - Sink).
+    /// Per PD 3.2 Tab. 6.17 (Fixed Supply PDO - Sink).
     /// Different from Source Fixed Supply PDO in bits 28-20.
     #[derive(Clone, Copy, PartialEq, Eq)]
     #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -81,7 +81,7 @@ impl Default for FixedSupply {
 impl FixedSupply {
     /// Create a new FixedSupply PDO for the required vSafe5V entry.
     ///
-    /// All sinks must include at least one PDO at 5V.
+    /// All sinks must include at least one PDO at 5 V.
     pub fn new_vsafe5v(operational_current_10ma: u16) -> Self {
         Self::default()
             .with_kind(0b00)
@@ -116,7 +116,7 @@ impl FixedSupply {
 bitfield! {
     /// A Sink Battery Supply PDO.
     ///
-    /// Per USB PD Spec R3.2 Table 6.19 (Battery Supply PDO - Sink).
+    /// Per PD 3.2 Tab. 6.19 (Battery Supply PDO - Sink).
     #[derive(Clone, Copy, PartialEq, Eq)]
     #[cfg_attr(feature = "defmt", derive(defmt::Format))]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -168,7 +168,7 @@ impl Default for Battery {
 bitfield! {
     /// A Sink Variable Supply PDO.
     ///
-    /// Per USB PD Spec R3.2 Table 6.18 (Variable Supply PDO - Sink).
+    /// Per PD 3.2 Tab. 6.18 (Variable Supply PDO - Sink).
     #[derive(Clone, Copy, PartialEq, Eq)]
     #[cfg_attr(feature = "defmt", derive(defmt::Format))]
     #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -282,7 +282,7 @@ impl SprAvs {
 
 /// A Sink Power Data Object.
 ///
-/// Per USB PD Spec R3.2 Section 6.4.1.6, sinks report power levels they can
+/// Per PD 3.2 Sec. 6.4.1.6, sinks report power levels they can
 /// operate at using Fixed, Variable, or Battery PDOs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -299,6 +299,7 @@ pub enum SinkPowerDataObject {
     /// SPR AVS requirement (Table 6.15).
     SprAvs(SprAvs),
     /// EPR AVS APDO (section 6.4.1.3.4.3), raw representation.
+    #[cfg(feature = "epr")]
     EprAvs(u32),
     /// Reserved APDO subtype, retained without interpreting its fields.
     Unknown(u32),
@@ -313,7 +314,9 @@ impl SinkPowerDataObject {
             SinkPowerDataObject::VariableSupply(v) => v.0,
             SinkPowerDataObject::Pps(p) => p.0,
             SinkPowerDataObject::SprAvs(a) => a.0,
-            SinkPowerDataObject::EprAvs(raw) | SinkPowerDataObject::Unknown(raw) => *raw,
+            #[cfg(feature = "epr")]
+            SinkPowerDataObject::EprAvs(raw) => *raw,
+            SinkPowerDataObject::Unknown(raw) => *raw,
         }
     }
 }
@@ -327,6 +330,7 @@ pub fn parse_raw_pdo(raw: u32) -> SinkPowerDataObject {
         2 => SinkPowerDataObject::VariableSupply(VariableSupply(raw)),
         _ => match (raw >> 28) & 3 {
             0 => SinkPowerDataObject::Pps(SprPps(raw)),
+            #[cfg(feature = "epr")]
             1 => SinkPowerDataObject::EprAvs(raw),
             2 => SinkPowerDataObject::SprAvs(SprAvs(raw)),
             _ => SinkPowerDataObject::Unknown(raw),
@@ -335,12 +339,15 @@ pub fn parse_raw_pdo(raw: u32) -> SinkPowerDataObject {
 }
 
 /// Seven SPR positions followed by up to four EPR objects (section 6.5.15.1).
-const MAX_CAPABILITIES_LEN: usize = 11;
+#[cfg(feature = "epr")]
+pub(crate) const MAX_CAPABILITIES_LEN: usize = 11;
+#[cfg(not(feature = "epr"))]
+const MAX_CAPABILITIES_LEN: usize = 7;
 
 /// Sink capabilities message content.
 ///
 /// Contains a list of Power Data Objects describing what power levels the sink
-/// can operate at. Per USB PD Spec R3.2 Section 6.4.1.6:
+/// can operate at. Per PD 3.2 Sec. 6.4.1.6:
 /// - All sinks shall minimally offer one PDO at vSafe5V
 /// - Maximum 7 PDOs for SPR mode
 #[derive(Clone, Debug, Default)]
@@ -351,7 +358,7 @@ pub struct SinkCapabilities(pub Vec<SinkPowerDataObject, MAX_CAPABILITIES_LEN>);
 impl SinkCapabilities {
     /// Create new sink capabilities with a single vSafe5V PDO.
     ///
-    /// This is the minimum required per spec - all sinks must support 5V.
+    /// This is the minimum required per PD 3.2 Sec. 6.4.1.6 - all sinks must support 5 V.
     pub fn new_vsafe5v_only(operational_current_10ma: u16) -> Self {
         let mut pdos = Vec::new();
         pdos.push(SinkPowerDataObject::FixedSupply(FixedSupply::new_vsafe5v(
@@ -366,12 +373,12 @@ impl SinkCapabilities {
         Self(pdos)
     }
 
-    /// Get the PDOs.
+    /// The sink power data objects.
     pub fn pdos(&self) -> &[SinkPowerDataObject] {
         &self.0
     }
 
-    /// Get the number of PDOs.
+    /// The number of contained sink power data objects.
     pub fn num_objects(&self) -> u8 {
         self.0.len() as u8
     }

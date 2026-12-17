@@ -1,6 +1,6 @@
 //! Definitions and implementations of data messages.
 //!
-//! See [6.4].
+//! Per PD 3.2 Sec. 6.4.
 use core::mem::size_of;
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -16,6 +16,7 @@ pub mod source_capabilities;
 
 pub mod sink_capabilities;
 
+#[cfg(feature = "epr")]
 pub mod epr_mode;
 
 // FIXME: add documentation
@@ -38,14 +39,13 @@ impl PdoKind for () {
     }
 }
 
-/// Types of data messages.
-///
-/// TODO: Add missing types as per [6.4] and [Table 6.6].
+/// Data message payload types, per PD 3.2 Sec. 6.4.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[allow(unused)]
+// TODO: Add missing types per PD 3.2 Sec. 6.4 and Tab. 6.6.
 pub enum Data {
     /// Source capabilities.
     SourceCapabilities(source_capabilities::SourceCapabilities),
@@ -54,18 +54,16 @@ pub enum Data {
     /// Request for a power level from the source.
     Request(request::PowerSource),
     /// Used to enter, acknowledge or exit EPR mode.
+    #[cfg(feature = "epr")]
     EprMode(epr_mode::EprModeDataObject),
-    /// Vendor defined messages (VDM).
-    ///
-    /// Currently parsed from the wire but not forwarded to user applications.
-    /// TODO: Add DevicePolicyManager callback to allow applications to handle vendor-specific messages.
+    /// Vendor defined messages (VDM), per PD 3.2 Sec. 6.4.9.
     VendorDefined((vendor_defined::VdmHeader, Vec<u32, 7>)),
     /// Alert Data Object (ADO), Table 6.25. Additional objects are ignored.
     Alert(u32),
     /// Revision Message Data Object (RMDO), Table 6.31.
     Revision(u32),
     /// Source_Info: SIDO1 and, from R3.2 V1.2, SIDO2 (Tables 6.29, 6.30).
-    /// Further objects are Ignored.
+    /// Further objects are ignored.
     SourceInfo(Vec<u32, 2>),
     /// BIST Data Object (BDO), Table 6.23. Test data objects are ignored.
     Bist(u32),
@@ -126,10 +124,11 @@ impl Data {
                     }
                 }
             }
+            #[cfg(feature = "epr")]
             DataMessageType::EprRequest => {
                 let num_objects = message.header.num_objects();
                 trace!("EprRequest: num_objects={}, len={}", num_objects, len);
-                // Per USB PD 3.x Section 6.4.9, EPR_Request always has 2 data objects
+                // Per PD 3.2 Sec. 6.4.9, EPR_Request always has 2 data objects
                 if num_objects == 2 && len >= 2 * PDO_SIZE {
                     let rdo = LittleEndian::read_u32(&payload[..PDO_SIZE]);
                     let raw_pdo = LittleEndian::read_u32(&payload[PDO_SIZE..2 * PDO_SIZE]);
@@ -147,6 +146,7 @@ impl Data {
                     Data::Unknown
                 }
             }
+            #[cfg(feature = "epr")]
             DataMessageType::EprMode => {
                 if len != PDO_SIZE {
                     Data::Unknown
@@ -168,24 +168,10 @@ impl Data {
             ),
             DataMessageType::Bist if len >= PDO_SIZE => Data::Bist(LittleEndian::read_u32(payload)),
             DataMessageType::VendorDefined => {
-                // Keep for now...
                 if len < PDO_SIZE {
                     Data::Unknown
                 } else {
-                    let num_obj = message.header.num_objects();
-                    trace!("VENDOR: {:?}, {:?}, {:?}", len, num_obj, payload);
-
-                    let header = {
-                        let raw = vendor_defined::VdmHeaderRaw(LittleEndian::read_u32(&payload[..PDO_SIZE]));
-                        match raw.vdm_type() {
-                            vendor_defined::VdmType::Unstructured => {
-                                vendor_defined::VdmHeader::Unstructured(vendor_defined::VdmHeaderUnstructured(raw.0))
-                            }
-                            vendor_defined::VdmType::Structured => {
-                                vendor_defined::VdmHeader::Structured(vendor_defined::VdmHeaderStructured(raw.0))
-                            }
-                        }
-                    };
+                    let header = vendor_defined::VdmHeader::from(LittleEndian::read_u32(payload));
 
                     let data = payload[PDO_SIZE..]
                         .as_chunks::<PDO_SIZE>()
@@ -196,16 +182,6 @@ impl Data {
                         .collect::<Vec<u32, 7>>();
 
                     trace!("VDM RX: {:?} {:?}", header, data);
-                    // trace!("HEADER: VDM:: TYPE: {:?}, VERS: {:?}", header.vdm_type(),
-                    // header.vdm_version()); trace!("HEADER: CMD:: TYPE: {:?}, CMD:
-                    // {:?}", header.command_type(), header.command());
-
-                    // Keep for now...
-                    // let pkt = payload
-                    //     .chunks_exact(1)
-                    //     .take(8)
-                    //     .map(|i| i[0])
-                    //     .collect::<Vec<u8, 8>>();
 
                     Data::VendorDefined((header, data))
                 }
@@ -228,15 +204,10 @@ impl Data {
             Self::Request(request::PowerSource::FixedVariableSupply(data_object)) => data_object.to_bytes(payload),
             Self::Request(request::PowerSource::Pps(data_object)) => data_object.to_bytes(payload),
             Self::Request(request::PowerSource::Avs(data_object)) => data_object.to_bytes(payload),
-            Self::Request(request::PowerSource::EprRequest(epr)) => {
-                // Write RDO (raw u32)
-                LittleEndian::write_u32(payload, epr.rdo);
-                // Write PDO copy as raw u32
-                let raw_pdo = epr.pdo.to_raw();
-                LittleEndian::write_u32(&mut payload[PDO_SIZE..], raw_pdo);
-                2 * PDO_SIZE
-            }
+            #[cfg(feature = "epr")]
+            Self::Request(request::PowerSource::EprRequest(epr)) => request::epr::to_bytes(epr, payload),
             Self::Request(_) => unimplemented!(),
+            #[cfg(feature = "epr")]
             Self::EprMode(epr_mode::EprModeDataObject(data_object)) => {
                 LittleEndian::write_u32(payload, *data_object);
                 PDO_SIZE

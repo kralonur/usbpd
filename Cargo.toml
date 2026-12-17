@@ -10,19 +10,17 @@ rust-version = "1.88"
 repository = "https://github.com/elagil/usbpd"
 license = "MIT"
 
-exclude = ["/.gitignore", "/.github/"]
-
 [workspace.dependencies]
-byteorder = { version = "1.5.1", default-features = false }
-defmt = "1.2.0"
-embassy-futures = "0.1.2"
-heapless = "0.9.4"
-log = "0.4.35"
+usbpd-traits = { version = "2.1.0", path = "./usbpd-traits" }
 proc-bitfield = "0.5.3"
-serde = { version = "1.0.230", default-features = false }
+byteorder = { version = "1.5.1", default-features = false }
+heapless = "0.9.4"
+uom = { package = "uom-ng", version = "0.39.0", default-features = false }
+embassy-futures = "0.1.2"
 
 thiserror = { version = "2.0.21", default-features = false }
+defmt = "1.2.0"
+log = "0.4.35"
+serde = { version = "1.0.230", default-features = false }
 
 tokio = "1.54.1"
-uom = { version = "0.38.0", default-features = false }
-usbpd-traits = { version = "2.0.0", path = "./usbpd-traits" }
